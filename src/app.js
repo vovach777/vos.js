@@ -39,9 +39,18 @@
 
   // Phones have no Ctrl, Esc, Tab and arrows
   const CODES = { 'ctrl-c': '\x03', 'ctrl-d': '\x04', esc: '\x1b', tab: '\t', up: 'A', down: 'B', right: 'C', left: 'D' };
+  // iOS shows its own small "Paste" bubble for readText(); taking the focus
+  // before the answer would close it. Without the clipboard: a system prompt.
+  async function paste() {
+    let s;
+    try { s = await navigator.clipboard.readText(); } catch (e) { s = window.prompt('Вставь текст сюда:'); }
+    if (s) term.paste(s);
+    term.focus();
+  }
   for (const b of keys.querySelectorAll('button')) {
     b.addEventListener('pointerdown', (e) => e.preventDefault());       // keep the keyboard open
     b.addEventListener('click', () => {
+      if (b.dataset.key === 'paste') return paste();
       const c = CODES[b.dataset.key];
       term.input(/^[ABCD]$/.test(c) ? (term.modes.applicationCursorKeysMode ? '\x1bO' : '\x1b[') + c : c);
       term.focus();

@@ -11,12 +11,14 @@
   #terminal { flex: 1; min-height: 0; padding: 6px 0 0 6px; }
   #keys { display: none; gap: 6px; padding: 6px; }
   #keys button { flex: 1; padding: 9px 0; border: 0; border-radius: 6px; background: #27303a; color: #d8dee6; font: 14px system-ui, sans-serif; touch-action: manipulation; }
+  #keys button[data-key=paste] { flex: 2.2; }
   @media (pointer: coarse) { #keys { display: flex; } }
 </style>
 </head>
 <body>
 <div id="terminal"></div>
 <div id="keys">
+  <button data-key="paste">Вставить</button>
   <button data-key="ctrl-c">^C</button><button data-key="ctrl-d">^D</button><button data-key="esc">Esc</button><button data-key="tab">Tab</button>
   <button data-key="up" aria-label="вверх">↑</button><button data-key="down" aria-label="вниз">↓</button><button data-key="left" aria-label="влево">←</button><button data-key="right" aria-label="вправо">→</button>
 </div>
