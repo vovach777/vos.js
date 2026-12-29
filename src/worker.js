@@ -81,14 +81,14 @@ function makeFs(busybox, tccLib) {
 }
 
 // Two converters from the ELF of tcc to wasm, with the same result: 'wasm' is
-// written in C and compiled by tcc itself, 'js' is src/wasmmat.js.
+// written in C and built by clang, 'js' is src/wasmmat.js.
 const OPTS = { copyStack: true, yieldLoops: YIELD_LOOPS };
 let inWasm = null;                    // a promise of the converter in wasm, from the first run on
 const converters = {
   js: (elf) => self.WasmMat.materialize(elf, OPTS).wasm,
   wasm: (elf) => {
     if (!inWasm) {
-      inWasm = load('wasmmat.wasm').then((r) => r.arrayBuffer()).then((b) => self.WasmMatWasm.create(new Uint8Array(b)));
+      inWasm = load('wasmmat.wasm').then((r) => r.arrayBuffer()).then((b) => WebAssembly.compile(b)).then((m) => self.WasmMatWasm.create(m));
       inWasm.catch(() => { inWasm = null; });
     }
     return inWasm.then((f) => f(elf, OPTS));

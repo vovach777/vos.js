@@ -1,32 +1,29 @@
-// The converter ELF -> wasm that is itself wasm: bin/wasmmat.wasm, built from
-// programs/wasmmat/wasmmat.c.  It runs as a program of its own small machine,
-// with nothing in it but the two files.  Same work as src/wasmmat.js, same bytes.
+// The converter ELF -> wasm that is itself wasm: bin/wasmmat.wasm, programs/wasmmat/wasmmat.c built by clang.
+// Same work as src/wasmmat.js, same bytes.
 (function (root) {
   'use strict';
 
-  // moduleBytes: bin/wasmmat.wasm
-  // -> (elf, { copyStack, yieldLoops, stackSize }) -> a promise of the wasm bytes
-  function create(moduleBytes) {
-    const fs = new root.VosMemFs.MemFs();
-    let runs = 0;
-    return async function materialize(elf, opts) {
-      const id = ++runs, input = '/' + id + '.elf', output = '/' + id + '.wasm';
-      const said = [];
-      const io = { rows: 24, cols: 80, ready: () => null, write: (b) => said.push(new TextDecoder().decode(b)) };
-      const host = root.VosHost.createHost(fs, io, () => null, () => null);
-      const argv = ['wasmmat', input, '-o', output];
-      if (opts.copyStack) argv.push('--copy-stack');
-      if (opts.yieldLoops) argv.push('--yield-loops', String(opts.yieldLoops));
-      if (opts.stackSize) argv.push('--stack', String(opts.stackSize));
-      fs.writeFile(input, elf);
-      try {
-        const code = await root.WasmGenCore.create(host, { rootBytes: moduleBytes, rootName: 'wasmmat.wasm', argv }).run();
-        if (code) throw new Error(said.join('').trim().replace('wasmmat: ' + input + ': ', '') || 'wasmmat: status ' + code);
-        return fs.readFile(output).slice();
-      } finally {
-        for (const p of [input, output]) try { fs.unlink(p); } catch (e) { if (e.code !== 'ENOENT') throw e; }
-        host.dispose();
-      }
+  // module: bin/wasmmat.wasm, compiled -> (elf, { stackSize, copyStack, yieldLoops }) -> the wasm bytes
+  function create(module) {
+    return function materialize(elf, opts) {
+      const out = [], said = [];
+      const piece = (p, n) => new Uint8Array(instance.exports.memory.buffer, p >>> 0, n >>> 0);     // above 2 GB they come as negative
+      const stop = { status: 0 };
+      const instance = new WebAssembly.Instance(module, { host: {
+        elf_size: () => elf.length,
+        elf_read: (p, n) => { piece(p, n).set(elf.subarray(0, n >>> 0)); },
+        write_out: (p, n) => { out.push(piece(p, n).slice()); },
+        write_err: (p, n) => { said.push(...piece(p, n)); },
+        quit: (status) => { stop.status = status; throw stop; }
+      } });
+      let status;
+      try { status = instance.exports.materialize(opts.copyStack ? 1 : 0, opts.yieldLoops || 0, opts.stackSize || 0); }
+      catch (e) { if (e !== stop) throw e; status = e.status; }
+      if (status) throw new Error(new TextDecoder().decode(new Uint8Array(said)).trim().replace('wasmmat: in.elf: ', '') || 'wasmmat: status ' + status);
+      const all = new Uint8Array(out.reduce((n, b) => n + b.length, 0));
+      let at = 0;
+      for (const b of out) { all.set(b, at); at += b.length; }
+      return all;
     };
   }
 

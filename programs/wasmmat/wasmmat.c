@@ -3,6 +3,7 @@
    The twin of tools/wasmmat.py of vovach777/tinycc (branch wasm) in C: the same ELF with the same options gives
    the same bytes, the section `wasmgen` included, and the same messages for the programs that are refused.
    Compiled by py-tcc and materialized, it is itself such a module, and then writes its own bytes again.
+   For the page clang builds it (clang/build.sh): there long, size_t and pointers have 4 bytes.
 
        wasmmat prog.elf -o prog.wasm [--stack N] [--copy-stack] [--yield-loops N]
 
@@ -233,11 +234,12 @@ static int utf8_next(Str x, int *i)
 static void check_utf8(Str x)
 {
     int i = 0;
-    while (i < x.n)
-        if (x.n - i >= 8 && !((uintptr_t)(x.p + i) & 7) && !(*(const uint64_t *)(const void *)(x.p + i) & 0x8080808080808080)) i += 8;
-        else
-        if (!(x.p[i] & 0x80)) i++;
+    uint64_t w;
+    while (i < x.n) {
+        if (x.n - i >= 8 && (memcpy(&w, x.p + i, 8), !(w & 0x8080808080808080))) i += 8;
+        else if (!(x.p[i] & 0x80)) i++;
         else if (utf8_next(x, &i) < 0) fail("not UTF-8 at byte %d of the text", i);
+    }
 }
 
 static int in_table(const unsigned *t, size_t n, int ch)

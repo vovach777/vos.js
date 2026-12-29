@@ -3,7 +3,7 @@
 #
 #   tools/build.sh [WORK]        WORK: a folder for sources and objects, build/ by default
 #
-# Needed: git, curl, tar, bzip2, patch, make, gcc, python3 (3.12 or newer).
+# Needed: git, curl, tar, bzip2, patch, make, gcc, python3 (3.12 or newer), clang with wasm-ld (18 was used).
 # TINYCC=folder: a checkout of vovach777/tinycc, branch wasm, instead of a clone.
 # WASM_YIELD_LOOPS=N: how many turns a loop makes before other processes and Ctrl-C get their turn (100000).
 set -eu
@@ -46,11 +46,11 @@ cp "$WORK/out/busybox_yield.wasm" "$top/bin/busybox.wasm"
     echo '];'
 } > "$top/bin/applets.js"
 
-# The converter of ELF into wasm, written in C.  wasmmat.py makes the wasm; `node test/compare.js`
-# checks that this wasm makes itself again.
+# The converter of ELF into wasm, written in C: built by clang for the page, by tcc for the test
+# that it makes itself (node test/compare.js).
+sh "$top/programs/wasmmat/clang/build.sh" "$top/bin/wasmmat.wasm"
 (cd "$top/programs/wasmmat" && "$TINYCC/py-tcc" -nostdlib -nostdinc -I"$TINYCC/lib/py/libpy/include" -I"$TINYCC/include" \
     wasmmat.c "$WORK/out/.obj/wasm_libc.o" "$WORK/out/.obj/libpy.a" -o "$WORK/wasmmat.elf")
-python3 "$TINYCC/tools/wasmmat.py" "$WORK/wasmmat.elf" -o "$top/bin/wasmmat.wasm" --copy-stack --yield-loops 100000
 gzip -n9 < "$WORK/wasmmat.elf" > "$top/test/wasmmat.elf.gz"
 
 # tcc for the machine, and what it needs in /usr/lib/tcc: headers and the C library.  libpy.a is a
