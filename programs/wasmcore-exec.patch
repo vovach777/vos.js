@@ -1,0 +1,77 @@
+diff --git a/tools/wasmcore.js b/tools/wasmcore.js
+index bf5c89d..bbce469 100644
+--- a/tools/wasmcore.js
++++ b/tools/wasmcore.js
+@@ -2115,10 +2115,13 @@ function create(host, options) {
+     if (name.indexOf('/') >= 0) {
+       let rp = name;
+       if (!path.isAbsolute(rp)) rp = path.resolve(p.cwd || '/', rp);
+-      if (hostFindProgram(p, base)) return { path: rp, virtual: true };
++      // A path names a file: ./test is the program just built, not the applet
++      // of that name.  The registry answers only for a file that is not there.
+       let st;
+       try { st = hcall(p, 'stat', rp); } catch (e) { if (e === HOST_SUSPEND) throw e;
+-        return { error: errnoOf(e) };
++        const err = errnoOf(e);
++        if (hostFindProgram(p, base)) return { path: rp, virtual: true };
++        return { error: err };
+       }
+       if (isDir(st)) { setErrno(13); return { error: 13 }; }
+       if ((st.mode & 0o111) === 0) return { error: 13 };
+@@ -2164,19 +2167,31 @@ function create(host, options) {
+       return p.moduleRec;
+     return null;
+   }
++  // Modules made from ELF files: path -> { bytes, rec }, the last few of them.
++  // The host returns the same array for an unchanged file, so the array tells one
++  // build of a program from the next: the length does not.  A module that leaves
++  // takes its pooled instances along, each has a memory of 70 MB.
+   const elfCache = new Map();
++  const MAX_ELF_MODULES = 4;
+   function materializeElfModule(resolvedPath) {
+     if (typeof H.materializeElf !== 'function') return null;
+-    try {
+-      const abs = path.resolve(resolvedPath);
+-      const cwd = path.resolve((currentProc && currentProc.cwd) || '/');
+-      const bytes = hcall(currentProc, 'materializeElf', abs, cwd);
+-      if (!bytes) return null;
+-      return loadProgramModule(resolvedPath, bytes);
+-    } catch (e) { if (e === HOST_SUSPEND) throw e;
+-      if (e === HOST_SUSPEND) throw e;
+-      return null;
++    const abs = path.resolve(resolvedPath);
++    const bytes = hcall(currentProc, 'materializeElf', abs, path.resolve((currentProc && currentProc.cwd) || '/'));
++    if (!bytes) return null;
++    let hit = elfCache.get(abs);
++    if (!hit || hit.bytes !== bytes) {
++      if (hit) instancePools.delete(hit.rec);
++      const own = Bytes.from(bytes);
++      hit = { bytes, rec: { bytes: own, meta: readMeta(own), module: new WebAssembly.Module(own), name: abs } };
++    }
++    elfCache.delete(abs);
++    elfCache.set(abs, hit);
++    if (elfCache.size > MAX_ELF_MODULES) {
++      const [oldest, old] = elfCache.entries().next().value;
++      elfCache.delete(oldest);
++      instancePools.delete(old.rec);
+     }
++    return hit.rec;
+   }
+   function startExec(p, file, argv, envMap) {
+     const sp = searchPath(p, file, envMap);
+@@ -2210,7 +2225,14 @@ function create(host, options) {
+         }
+       }
+     }
+-    const elfRec = sp.virtual ? null : materializeElfModule(sp.path);
++    let elfRec = null;
++    try { elfRec = sp.virtual ? null : materializeElfModule(sp.path); } catch (e) { if (e === HOST_SUSPEND) throw e;
++      // an ELF that is not a program for this machine; ENOEXEC would make the
++      // shell read it as a script
++      writeStderr(`${sp.path}: ${(e && e.message) || e}\n`);
++      setErrno(22);
++      return -1;
++    }
+     const mrec = elfRec || findExecModule(p, sp.path);
+     if (!mrec) { setErrno(8); return -1; }
+     p.pending = {

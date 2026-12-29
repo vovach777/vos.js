@@ -17,8 +17,7 @@ if (!isMainThread) {
     for (const n of names) { const f = path.join(dir, n); vm.runInThisContext(fs.readFileSync(f, 'utf8'), { filename: f }); }
   };
   globalThis.fetch = async (u) => {
-    const b = fs.readFileSync(path.resolve(dir, u));
-    return { ok: true, status: 200, arrayBuffer: async () => b.buffer.slice(b.byteOffset, b.byteOffset + b.length) };
+    return new Response(fs.readFileSync(path.resolve(dir, u)));
   };
   importScripts('worker.js');
   parentPort.on('message', (data) => globalThis.onmessage({ data }));

@@ -4,11 +4,13 @@
 // worker -> page:  {type:'ready'}, {type:'output', bytes}, {type:'exit', code}, {type:'fatal', message}
 'use strict';
 
-importScripts('memfs.js', 'host.js', '../core/wasmproc.js', '../core/wasmterm.js', '../core/wasmcore.js', '../bin/applets.js');
+importScripts('memfs.js', 'host.js', '../core/wasmproc.js', '../core/wasmterm.js', '../core/wasmcore.js', '../bin/applets.js',
+  'wasmmat.js');
 
 const HIGH_WATER = 256 * 1024;        // bytes the page has not drawn yet before the machine waits
 const APPLETS = new Set(self.VOS_APPLETS);
 const HOME = '/root';
+const YIELD_LOOPS = 100000;           // as in tools/build.sh: how soon Ctrl-C stops a program that only counts
 
 const io = {
   rows: 24, cols: 80, unacked: 0, chunks: [], size: 0, scheduled: false, waiting: null,
@@ -39,35 +41,66 @@ const io = {
   }
 };
 
-function makeFs(busybox) {
+async function load(name) {
+  const r = await fetch('../bin/' + name);
+  if (!r.ok) throw new Error(name + ': HTTP ' + r.status);
+  return r;
+}
+
+// A tar (ustar, files only) into the file system
+function untar(fs, tar) {
+  const str = (at, n) => { const b = tar.subarray(at, at + n), z = b.indexOf(0); return new TextDecoder().decode(z < 0 ? b : b.subarray(0, z)); };
+  for (let at = 0; tar[at]; ) {
+    const size = parseInt(str(at + 124, 12), 8), p = '/' + str(at, 100);
+    for (let i = p.indexOf('/', 1); i > 0; i = p.indexOf('/', i + 1))
+      try { fs.mkdir(p.slice(0, i)); } catch (e) { if (e.code !== 'EEXIST') throw e; }
+    fs.writeFile(p, tar.subarray(at + 512, at + 512 + size), 0o644);
+    at += 512 + Math.ceil(size / 512) * 512;
+  }
+}
+
+function makeFs(busybox, tccLib) {
   const fs = new self.VosMemFs.MemFs();
   for (const d of ['/bin', '/dev', '/etc', HOME, '/tmp']) fs.mkdir(d);
   fs.chmod('/tmp', 0o1777);
   for (const d of ['null', 'zero', 'tty']) fs.mkdev('/dev/' + d, d);
   fs.writeFile('/bin/busybox', busybox, 0o755, true);
   for (const a of APPLETS) fs.symlink('busybox', '/bin/' + a);
+  untar(fs, tccLib);
+  fs.writeFile('/bin/tcc', 'tcc.wasm is fetched on the first run.\n', 0o755);
   fs.writeFile('/etc/passwd', 'root:x:0:0:root:' + HOME + ':/bin/sh\n');
   fs.writeFile('/etc/group', 'root:x:0:\n');
   fs.writeFile(HOME + '/readme.txt',
     'BusyBox sh, compiled by tinycc into WebAssembly, runs in this page.\n' +
     'Files live in memory and are gone when the page is closed.\n\n' +
-    'Try:  ls /bin | wc -l      (echo b; echo a) | sort      vi readme.txt\n');
+    'Try:  ls /bin | wc -l      (echo b; echo a) | sort      vi readme.txt\n' +
+    '      tcc hello.c -o hello && ./hello\n');
+  fs.writeFile(HOME + '/hello.c',
+    '#include <stdio.h>\n\nint main(void) {\n    printf("Hello from tcc in the browser\\n");\n    return 0;\n}\n');
   return fs;
 }
 
-let busybox = null, fs = null, core = null;
+let busybox = null, tcc = null, fs = null, core = null;
 
 async function start(msg) {
   io.rows = msg.rows;
   io.cols = msg.cols;
   if (!busybox) {
-    const r = await fetch(msg.program || '../bin/busybox.wasm');
-    if (!r.ok) throw new Error('busybox.wasm: HTTP ' + r.status);
-    busybox = new Uint8Array(await r.arrayBuffer());
-    fs = makeFs(busybox);
+    const [bb, lib] = await Promise.all([msg.program ? fetch(msg.program) : load('busybox.wasm'), load('tcc-lib.tar.gz')]);
+    const tar = new Response(lib.body.pipeThrough(new DecompressionStream('gzip')));
+    busybox = new Uint8Array(await bb.arrayBuffer());
+    fs = makeFs(busybox, new Uint8Array(await tar.arrayBuffer()));
   }
   const program = { name: 'busybox', moduleBytes: busybox };
-  const host = self.VosHost.createHost(fs, io, (name) => (APPLETS.has(name) ? program : null));
+  const programs = (name) => {
+    if (APPLETS.has(name)) return program;
+    if (name !== 'tcc') return null;
+    return tcc || load('tcc.wasm').then((r) => r.arrayBuffer())
+      .then((b) => (tcc = { name: 'tcc', moduleBytes: new Uint8Array(b) }))
+      .catch((e) => { io.write(new TextEncoder().encode(e.message + '\r\n')); return null; });
+  };
+  const materialize = (elf) => self.WasmMat.materialize(elf, { copyStack: true, yieldLoops: YIELD_LOOPS }).wasm;
+  const host = self.VosHost.createHost(fs, io, programs, materialize);
   core = self.WasmGenCore.create(host, {
     rootBytes: busybox, rootName: 'busybox.wasm', argv: ['sh', '-i'],
     env: { PATH: '/bin', HOME, PWD: HOME, USER: 'root', SHELL: '/bin/sh', TERM: 'xterm-256color', PS1: '\\w \\$ ' },

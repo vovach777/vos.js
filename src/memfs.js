@@ -27,6 +27,7 @@
       this.atimeMs = this.mtimeMs = this.ctimeMs = Date.now();
       this.buf = EMPTY;      // regular file: capacity, only [0, size) is data
       this.size = 0;
+      this.version = 0;      // regular file: grows with every change of the data
       this.owned = true;     // false: buf belongs to somebody else, copy before the first write
       this.entries = null;   // directory: name -> Inode
       this.parent = null;    // directory: for ".."
@@ -39,6 +40,7 @@
     isSymbolicLink() { return this.kind === S_IFLNK; }
     isCharacterDevice() { return this.kind === S_IFCHR; }
     resize(n) {
+      this.version++;
       if (n > this.buf.length || !this.owned) {
         let cap = this.owned ? Math.max(256, this.buf.length) : n;
         while (cap < n) cap *= 2;
@@ -281,6 +283,7 @@
       const at = (f.flags & O_APPEND) ? n.size : own ? f.pos : pos;
       if (at + len > n.size || !n.owned) n.resize(Math.max(n.size, at + len));
       n.buf.set(buf.subarray(off, off + len), at);
+      n.version++;
       if (own) f.pos = at + len;
       n.mtimeMs = n.ctimeMs = Date.now();
       return len;

@@ -14,6 +14,10 @@
     const lines = t.since(from).split('\n');
     return lines.slice(1, -1).join('\n');
   }
+  // Writes a file as a person would paste it: cat > name << 'E'
+  async function type(t, name, lines) {
+    await run(t, 'cat > ' + name + " << 'E'\r" + lines.join('\r') + '\rE');
+  }
   const same = (got, want) => need(got === want, 'got ' + JSON.stringify(got) + ', want ' + JSON.stringify(want));
 
   const list = [
@@ -119,6 +123,86 @@
       const t0 = Date.now();
       same(await run(t, 'i=0; while [ $i -lt 50 ]; do /bin/true; i=$((i+1)); done; echo $i', 60000), '50');
       t.note(((Date.now() - t0) / 50).toFixed(1) + ' ms each');
+    }],
+    ['tcc: hello with printf', async (t) => {
+      const cmd = 'tcc hello.c -o hello && ./hello', want = 'Hello from tcc in the browser', at = [Date.now()];
+      for (const c of [cmd, cmd, './hello']) { same(await run(t, c, 60000), want); at.push(Date.now()); }
+      t.note('first ' + (at[1] - at[0]) + ' ms, again ' + (at[2] - at[1]) + ' ms, only run ' + (at[3] - at[2]) + ' ms');
+    }],
+    ['tcc: a rebuilt program of the same size is the new one', async (t) => {
+      for (const d of [1, 2, 3])
+        same(await run(t, "echo 'int main(void) { return " + d + "; }' > r.c; tcc r.c -o r && ./r; echo $?", 60000), String(d));
+    }],
+    ['tcc: ./test is the program, not the applet', async (t) => {
+      await type(t, 'test.c', ['#include <stdio.h>', 'int main(int c, char **v) { printf("%s %d\\n", v[1], c); return 0; }']);
+      same(await run(t, 'tcc test.c -o test; ./test mine', 60000), 'mine 2');
+    }],
+    ['tcc: two files, a header, objects', async (t) => {
+      await type(t, 'two.h', ['int twice(int);']);
+      await type(t, 'a.c', ['#include "two.h"', 'int main(void) { return twice(21); }']);
+      await type(t, 'b.c', ['#include "two.h"', 'int twice(int x) { return 2 * x; }']);
+      same(await run(t, 'tcc -c a.c && tcc -c b.c && tcc a.o b.o -o ab && ./ab; echo $?', 60000), '42');
+      same(await run(t, 'tcc a.c b.c -o ab2 && ./ab2; echo $?', 60000), '42');
+    }],
+    ['tcc: errors of the compiler and of the linker, their status', async (t) => {
+      await type(t, 'e.c', ['int main(void) { return x; }']);
+      same(await run(t, 'tcc e.c -o e; echo $?; ls e', 60000),
+        "e.c:1: error: 'x' undeclared\n1\nls: e: No such file or directory");
+      await type(t, 'e.c', ['int f(void);', 'int main(void) { return f(); }']);
+      same(await run(t, 'tcc e.c -o e; echo $?', 60000), "tcc: error: unresolved reference to 'f'\n1");
+    }],
+    ['tcc: scanf from a pipe and from the terminal, floats, malloc, qsort', async (t) => {
+      await type(t, 'in.c', ['#include <stdio.h>', '#include <stdlib.h>', 'static int cmp(const void *a, const void *b) {',
+        '  double x = *(double *)a, y = *(double *)b;', '  return (x > y) - (x < y);', '}',
+        'int main(void) {', '  int n, i;', '  double *v;', '  if (scanf("%d", &n) != 1) return 1;',
+        '  v = malloc(n * sizeof *v);', '  for (i = 0; i < n; i++) scanf("%lf", v + i);',
+        '  qsort(v, n, sizeof *v, cmp);', '  for (i = 0; i < n; i++) printf("%.3f ", v[i] / 3);',
+        '  puts("");', '  return 0;', '}']);
+      same(await run(t, "tcc in.c -o in; echo '3 2.5 -1e3 7' | ./in", 60000), '-333.333 0.833 2.333 ');
+      const from = t.mark();
+      t.send('./in\r');
+      await t.sleep(300);
+      t.send('2 9\r3\r');
+      await t.wait(() => t.since(from).includes('1.000 3.000') && PROMPT.test(t.screen()), 5000, 'the sorted numbers');
+    }],
+    ['tcc: a program that forks', async (t) => {
+      await type(t, 'fk.c', ['#include <stdio.h>', '#include <unistd.h>', '#include <sys/wait.h>', 'int main(void) {',
+        '  int p[2], st, i, sum = 0;', '  char c;', '  pipe(p);', '  for (i = 1; i <= 3; i++)',
+        '    if (fork() == 0) { c = i * 10; write(p[1], &c, 1); _exit(i); }', '  close(p[1]);',
+        '  while (read(p[0], &c, 1) == 1) sum += c;', '  for (i = 0; i < 3; i++) { wait(&st); sum += WEXITSTATUS(st); }',
+        '  printf("sum %d\\n", sum);', '  return 0;', '}']);
+      same(await run(t, 'tcc fk.c -o fk && ./fk', 60000), 'sum 66');
+    }],
+    ['tcc: Ctrl-C stops a counting loop of a new program', async (t) => {
+      await type(t, 'loop.c', ['int main(void) { volatile long i = 0; for (;;) i++; }']);
+      same(await run(t, 'tcc loop.c -o loop', 60000), '');
+      const from = t.mark();
+      t.send('./loop\r');
+      await t.sleep(800);
+      need(!t.since(from).includes('\n/') && !t.since(from).includes('\n~'), 'the program is not running');
+      const t0 = Date.now();
+      t.send('\x03');
+      await t.wait(() => PROMPT.test(t.since(from)) && t.since(from).includes('\n'), 3000, 'prompt after ^C');
+      t.note('^C to prompt ' + (Date.now() - t0) + ' ms');
+      same(await run(t, 'echo $?'), '130');
+    }],
+    ['tcc: undefined behaviour that is refused before the run', async (t) => {
+      await type(t, 'sj.c', ['#include <setjmp.h>', 'jmp_buf b;', 'int main(void) { int x = setjmp(b); return x; }']);
+      const s = await run(t, 'tcc sj.c -o sj && ./sj; echo $?', 60000);
+      need(s.includes('ISO C 7.13.1.1') && !s.endsWith('\n0'), s);
+    }],
+    ['tcc: 4000 functions, 36000 lines', async (t) => {
+      await type(t, 'gen.awk', ['BEGIN {', '  print "#include <stdio.h>"', '  for (i = 0; i < 4000; i++) {',
+        '    printf "static int f%d(int x)\\n{\\n  int i, s = x;\\n  for (i = 0; i < %d; i++)\\n", i, i % 7',
+        '    printf "    s = s * 31 + (i ^ %d);\\n  if (s & 1) s ^= %d;\\n  return s;\\n}\\n", i, i', '  }',
+        '  print "int main(void) { unsigned s = 0;"', '  for (i = 0; i < 4000; i++) printf "s += f%d(s);\\n", i',
+        '  print "printf(\\"%u\\\\n\\", s); return 0; }"', '}']);
+      same(await run(t, 'awk -f gen.awk > big.c; wc -l < big.c', 60000), '36003');
+      const t0 = Date.now();
+      same(await run(t, 'tcc big.c -o big; echo $?', 120000), '0');
+      const t1 = Date.now();
+      same(await run(t, './big', 120000), '1717032128');         // what gcc -fwrapv gives
+      t.note('compile ' + (t1 - t0) + ' ms, convert and run ' + (Date.now() - t1) + ' ms');
     }],
     ['exit, start again, files are still here', async (t) => {
       await run(t, 'echo kept > /tmp/k');

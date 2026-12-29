@@ -8,7 +8,9 @@
   // io: { write(bytes), ready() -> Promise|null, rows, cols }
   //   ready() is the brake: while the page is behind with drawing, it returns a
   //   promise and the scheduler waits for it instead of making more output.
-  function createHost(fs, io, programs) {
+  // programs(name) -> { name, moduleBytes } | null, or a promise of it
+  // materialize(elf) -> the bytes of a wasm module
+  function createHost(fs, io, programs, materialize) {
     const files = new Map();          // host descriptor -> open file | 'tty'
     let nextFd = 3;                   // 0, 1 and 2 are the terminal
     const file = (fd) => files.get(fd) || fail('EBADF');
@@ -35,6 +37,19 @@
         isSymbolicLink: () => false, isCharacterDevice: () => true };
     };
     const onFile = (fd) => { const f = file(fd); return f === 'tty' ? fail('EINVAL') : f; };
+    // An executable of tcc is an ELF with IR inside: it becomes wasm on the first
+    // run and stays so until the file changes.
+    const built = new WeakMap();      // inode -> { version, wasm }
+    function materializeElf(p) {
+      const n = fs.lookup(p);
+      if (!n.isFile() || n.size < 20 || n.buf[0] !== 0x7F || n.buf[1] !== 0x45 || n.buf[2] !== 0x4C || n.buf[3] !== 0x46) return null;
+      let b = built.get(n);
+      if (!b || b.version !== n.version) {
+        b = { version: n.version, wasm: materialize(n.buf.slice(0, n.size)) };
+        built.set(n, b);
+      }
+      return b.wasm;
+    }
     const noSystem = () => ({ status: 127, signal: null, signalNumber: 0, signals: [],
       stdout: new Uint8Array(0), stderr: new Uint8Array(0) });
 
@@ -99,7 +114,7 @@
       memoryUsageRss: () => 0,
       strerror: (code) => 'Unknown error ' + code,
       findProgram: programs,
-      materializeElf: () => null,
+      materializeElf,
       spawn: noSystem,
       runSystem: noSystem,
 
