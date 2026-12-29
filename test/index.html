@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vos.js: проверка</title>
+<link rel="stylesheet" href="../vendor/xterm/xterm.css">
+<style>
+  body { margin: 0; padding: 12px; background: #101418; color: #d8dee6; font: 14px/1.5 ui-monospace, Menlo, Consolas, monospace; }
+  #terminal { overflow-x: auto; }
+  .bad { color: #ff8f8f; }
+  #log div { overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<div id="log"></div>
+<div id="terminal"></div>
+<script src="../vendor/xterm/xterm.js"></script>
+<script src="../src/machine.js"></script>
+<script src="scenarios.js"></script>
+<script>
+  'use strict';
+  const log = document.getElementById('log');
+  const out = (s, ok) => { const d = document.createElement('div'); d.textContent = s; if (!ok) d.className = 'bad'; log.append(d); };
+  out(navigator.userAgent, true);
+  const term = new Terminal({ rows: 24, cols: 80, scrollback: 5000, fontSize: 11, allowProposedApi: true });
+  term.open(document.getElementById('terminal'));
+  VosTest.runAll(term, new Worker('../src/worker.js'), undefined, out)
+    .then((bad) => { document.title = bad ? 'FAIL ' + bad : 'PASS'; });
+</script>
+</body>
+</html>

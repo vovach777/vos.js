@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>vos.js</title>
+<link rel="stylesheet" href="vendor/xterm/xterm.css">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #101418; }
+  body { display: flex; flex-direction: column; }
+  #terminal { flex: 1; min-height: 0; padding: 6px 0 0 6px; }
+  #keys { display: none; gap: 6px; padding: 6px; }
+  #keys button { flex: 1; padding: 9px 0; border: 0; border-radius: 6px; background: #27303a; color: #d8dee6; font: 14px system-ui, sans-serif; touch-action: manipulation; }
+  @media (pointer: coarse) { #keys { display: flex; } }
+</style>
+</head>
+<body>
+<div id="terminal"></div>
+<div id="keys">
+  <button data-key="ctrl-c">^C</button><button data-key="ctrl-d">^D</button><button data-key="esc">Esc</button><button data-key="tab">Tab</button>
+  <button data-key="up" aria-label="вверх">↑</button><button data-key="down" aria-label="вниз">↓</button><button data-key="left" aria-label="влево">←</button><button data-key="right" aria-label="вправо">→</button>
+</div>
+<script src="vendor/xterm/xterm.js"></script>
+<script src="vendor/xterm/addon-fit.js"></script>
+<script src="src/machine.js"></script>
+<script src="src/app.js"></script>
+</body>
+</html>

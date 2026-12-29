@@ -1,0 +1,82 @@
+diff --git a/tools/wasmmat.py b/tools/wasmmat.py
+index 777ffe8..6fc4db3 100644
+--- a/tools/wasmmat.py
++++ b/tools/wasmmat.py
+@@ -495,6 +495,8 @@ class FuncGen:
+         self.cs_active = self.cs_mode and (
+             any(ins.op == "call" for ins in self.f.body)
+             or int(gen.opts.get("yield_loops", 0) or 0) > 0)
++        self.loops_yield = (gen.yield_loop_idx is not None and self.cs_active
++                            and fi.idx not in gen.no_yield)
+         self.cs_fp = self.new_local(I64) if self.cs_active else None
+         self.cs_resumed = self.new_local(I32) if self.cs_active else None
+         self.cs_sites = []
+@@ -1293,7 +1295,7 @@ class FuncGen:
+         last = body[blk[1] - 1] if blk[1] > blk[0] else None
+         op = last.op if last is not None else None
+         if op == "jmp":
+-            if self.gen.yield_loop_idx is not None and self.cs_active and blk[2][0] <= i:
++            if self.loops_yield and blk[2][0] <= i:
+                 self.emit_loop_yield(blk[2][0])
+             c.i32c(blk[2][0])
+             c.set(self.pc)
+@@ -1304,7 +1306,7 @@ class FuncGen:
+             c.op(I64_EQZ)
+             c.op(IF, VOID)
+             if op == "bz":
+-                if self.gen.yield_loop_idx is not None and self.cs_active and blk[2][0] <= i:
++                if self.loops_yield and blk[2][0] <= i:
+                     self.emit_loop_yield(blk[2][0])
+                 c.i32c(blk[2][0])
+                 c.set(self.pc)
+@@ -1314,7 +1316,7 @@ class FuncGen:
+             if op == "bz":
+                 self.emit_fall(blk[2][1], i + 1)
+             else:
+-                if self.gen.yield_loop_idx is not None and self.cs_active and blk[2][0] <= i:
++                if self.loops_yield and blk[2][0] <= i:
+                     self.emit_loop_yield(blk[2][0])
+                 c.i32c(blk[2][0])
+                 c.set(self.pc)
+@@ -2742,6 +2744,32 @@ class WasmGen:
+             self.die_idx = imp.idx
+         self.imports, self.import_of = imports, import_of
+ 
++    def hidden_callees(self):
++        """malloc, free and all that they call: their loops must not yield.
++
++        The code generated for alloca, VLAs and frames in the heap calls malloc
++        and free by itself, not through a call of the IR, so it neither saves
++        the frame before them nor looks at __cs_suspend after them.  A yield
++        inside gave 0 for the pointer (a trap) or left the flag set for the
++        caller.  These loops are bounded by the length of the free list."""
++        seen, work = set(), []
++        if self.has_alloc:
++            work = [fi for fi in self.fis if fi.idx in (self.malloc_idx, self.free_idx)]
++        while work:
++            fi = work.pop()
++            if fi.idx in seen:
++                continue
++            seen.add(fi.idx)
++            for ins in fi.f.body:
++                if ins.op != "call":
++                    continue
++                for a in ins.args:
++                    if isinstance(a, str) and a.startswith("$"):
++                        callee = self.fi_by_addr.get(int(a[1:], 16))
++                        if callee is not None:
++                            work.append(callee)
++        return seen
++
+     def indirect_signatures(self):
+         """Distinct wasm signatures of indirect calls (target is the wasm pointer)."""
+         sigs, seen = [], set()
+@@ -2861,6 +2889,8 @@ class WasmGen:
+                     self.malloc_idx = fi.idx
+                 elif fi.f.name == "free":
+                     self.free_idx = fi.idx
++        if self.yield_loop_idx is not None:
++            self.no_yield = self.hidden_callees()
+         nfuncs = len(self.funcs)
+         # helper type indices
+         if self.has_indirect:
