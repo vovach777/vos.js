@@ -114,7 +114,7 @@ async function start(msg) {
       .then((b) => (tcc = { name: 'tcc', moduleBytes: new Uint8Array(b) }))
       .catch((e) => { io.write(new TextEncoder().encode(e.message + '\r\n')); return null; });
   };
-  const host = self.VosHost.createHost(fs, io, programs, converters[msg.converter] || converters.wasm);
+  const host = self.VosHost.createHost(fs, io, programs, converters[msg.converter] || converters.js);
   core = self.WasmGenCore.create(host, {
     rootBytes: busybox, rootName: 'busybox.wasm', argv: ['sh', '-i'],
     env: { PATH: '/bin', HOME, PWD: HOME, USER: 'root', SHELL: '/bin/sh', TERM: 'xterm-256color', PS1: '\\w \\$ ' },

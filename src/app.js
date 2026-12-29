@@ -27,8 +27,8 @@
 
   const note = (s) => term.write('\x1b[2m' + s + '\x1b[0m\r\n');
   let stopped = false;
-  // ?wasmmat=js: programs of tcc go through the converter in JS instead of the one in wasm
-  const converter = new URLSearchParams(location.search).get('wasmmat') || 'wasm';
+  // ?wasmmat=wasm: programs of tcc go through the converter in wasm instead of the one in JS
+  const converter = new URLSearchParams(location.search).get('wasmmat') || 'js';
   const machine = VosMachine.connect(term, new Worker('src/worker.js'), {
     ready() {},
     exit(code) { stopped = true; note('\r\n[sh завершился, код ' + code + '. Нажми Enter, чтобы запустить снова]'); },
