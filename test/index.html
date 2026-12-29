@@ -25,7 +25,9 @@
   out(navigator.userAgent, true);
   const term = new Terminal({ rows: 24, cols: 80, scrollback: 5000, fontSize: 11, allowProposedApi: true });
   term.open(document.getElementById('terminal'));
-  VosTest.runAll(term, new Worker('../src/worker.js'), undefined, out)
+  const converter = new URLSearchParams(location.search).get('wasmmat') || 'wasm';
+  out('ELF -> wasm: ' + converter + (converter === 'js' ? '' : ' (?wasmmat=js: the one in JS)'), true);
+  VosTest.runAll(term, new Worker('../src/worker.js'), undefined, out, converter)
     .then((bad) => { document.title = bad ? 'FAIL ' + bad : 'PASS'; });
 </script>
 </body>

@@ -1,11 +1,11 @@
 // The machine: runs BusyBox sh on wasmcore.js inside a worker.
 //
-// page -> worker:  {type:'start', rows, cols, program}, {type:'input', bytes}, {type:'resize', rows, cols}, {type:'ack', n}
+// page -> worker:  {type:'start', rows, cols, program, converter}, {type:'input', bytes}, {type:'resize', rows, cols}, {type:'ack', n}
 // worker -> page:  {type:'ready'}, {type:'output', bytes}, {type:'exit', code}, {type:'fatal', message}
 'use strict';
 
 importScripts('memfs.js', 'host.js', '../core/wasmproc.js', '../core/wasmterm.js', '../core/wasmcore.js', '../bin/applets.js',
-  'wasmmat.js');
+  'wasmmat.js', 'wasmmat-wasm.js');
 
 const HIGH_WATER = 256 * 1024;        // bytes the page has not drawn yet before the machine waits
 const APPLETS = new Set(self.VOS_APPLETS);
@@ -80,6 +80,21 @@ function makeFs(busybox, tccLib) {
   return fs;
 }
 
+// Two converters from the ELF of tcc to wasm, with the same result: 'wasm' is
+// written in C and compiled by tcc itself, 'js' is src/wasmmat.js.
+const OPTS = { copyStack: true, yieldLoops: YIELD_LOOPS };
+let inWasm = null;                    // a promise of the converter in wasm, from the first run on
+const converters = {
+  js: (elf) => self.WasmMat.materialize(elf, OPTS).wasm,
+  wasm: (elf) => {
+    if (!inWasm) {
+      inWasm = load('wasmmat.wasm').then((r) => r.arrayBuffer()).then((b) => self.WasmMatWasm.create(new Uint8Array(b)));
+      inWasm.catch(() => { inWasm = null; });
+    }
+    return inWasm.then((f) => f(elf, OPTS));
+  }
+};
+
 let busybox = null, tcc = null, fs = null, core = null;
 
 async function start(msg) {
@@ -99,8 +114,7 @@ async function start(msg) {
       .then((b) => (tcc = { name: 'tcc', moduleBytes: new Uint8Array(b) }))
       .catch((e) => { io.write(new TextEncoder().encode(e.message + '\r\n')); return null; });
   };
-  const materialize = (elf) => self.WasmMat.materialize(elf, { copyStack: true, yieldLoops: YIELD_LOOPS }).wasm;
-  const host = self.VosHost.createHost(fs, io, programs, materialize);
+  const host = self.VosHost.createHost(fs, io, programs, converters[msg.converter] || converters.wasm);
   core = self.WasmGenCore.create(host, {
     rootBytes: busybox, rootName: 'busybox.wasm', argv: ['sh', '-i'],
     env: { PATH: '/bin', HOME, PWD: HOME, USER: 'root', SHELL: '/bin/sh', TERM: 'xterm-256color', PS1: '\\w \\$ ' },

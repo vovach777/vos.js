@@ -46,6 +46,13 @@ cp "$WORK/out/busybox_yield.wasm" "$top/bin/busybox.wasm"
     echo '];'
 } > "$top/bin/applets.js"
 
+# The converter of ELF into wasm, written in C.  wasmmat.py makes the wasm; `node test/compare.js`
+# checks that this wasm makes itself again.
+(cd "$top/programs/wasmmat" && "$TINYCC/py-tcc" -nostdlib -nostdinc -I"$TINYCC/lib/py/libpy/include" -I"$TINYCC/include" \
+    wasmmat.c "$WORK/out/.obj/wasm_libc.o" "$WORK/out/.obj/libpy.a" -o "$WORK/wasmmat.elf")
+python3 "$TINYCC/tools/wasmmat.py" "$WORK/wasmmat.elf" -o "$top/bin/wasmmat.wasm" --copy-stack --yield-loops 100000
+gzip -n9 < "$WORK/wasmmat.elf" > "$top/test/wasmmat.elf.gz"
+
 # tcc for the machine, and what it needs in /usr/lib/tcc: headers and the C library.  libpy.a is a
 # linker script: the library in wasm goes whole and first, then the names that the host gives.
 python3 "$TINYCC/tools/wasmmat.py" "$WORK/out/tinycc-build/tcc.elf" -o "$top/bin/tcc.wasm" \

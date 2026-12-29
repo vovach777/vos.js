@@ -27,11 +27,13 @@
 
   const note = (s) => term.write('\x1b[2m' + s + '\x1b[0m\r\n');
   let stopped = false;
+  // ?wasmmat=js: programs of tcc go through the converter in JS instead of the one in wasm
+  const converter = new URLSearchParams(location.search).get('wasmmat') || 'wasm';
   const machine = VosMachine.connect(term, new Worker('src/worker.js'), {
     ready() {},
     exit(code) { stopped = true; note('\r\n[sh завершился, код ' + code + '. Нажми Enter, чтобы запустить снова]'); },
     fatal(message) { stopped = true; note('\r\n[машина упала: ' + message + '. Нажми Enter, чтобы запустить снова]'); }
-  });
+  }, converter);
   term.onData((s) => { if (stopped && s === '\r') { stopped = false; machine.start(); } });
   note('Загружаю BusyBox…');
   machine.start();

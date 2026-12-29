@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vos.js: два преобразователя</title>
+<style>
+  body { margin: 0; padding: 12px; background: #101418; color: #d8dee6; font: 15px/1.5 system-ui, sans-serif; }
+  table { border-collapse: collapse; margin: 12px 0; }
+  td, th { padding: 4px 14px 4px 0; text-align: left; }
+  .bad { color: #ff8f8f; }
+</style>
+</head>
+<body>
+<p>ELF, который сделал tcc, превращают в wasm две программы: одна на JS, другая на C, собранная самим tcc в wasm.
+Здесь обе берут одно и то же: исполняемый файл второй из них.</p>
+<div id="out">Считаю…</div>
+<script src="../src/memfs.js"></script>
+<script src="../src/host.js"></script>
+<script src="../core/wasmproc.js"></script>
+<script src="../core/wasmterm.js"></script>
+<script src="../core/wasmcore.js"></script>
+<script src="../src/wasmmat.js"></script>
+<script src="../src/wasmmat-wasm.js"></script>
+<script src="compare.js"></script>
+<script>
+  'use strict';
+  const box = document.getElementById('out');
+  const get = async (u) => { const r = await fetch(u); if (!r.ok) throw new Error(u + ': HTTP ' + r.status); return r; };
+  const bytes = async (r) => new Uint8Array(await r.arrayBuffer());
+  (async () => {
+    const program = await bytes(await get('../bin/wasmmat.wasm'));
+    const elf = await bytes(new Response((await get('wasmmat.elf.gz')).body.pipeThrough(new DecompressionStream('gzip'))));
+    const r = await VosCompare.compare(elf, WasmMatWasm.create(program));
+    const itself = VosCompare.same(r.bytes, program), ok = r.same && itself;
+    const row = (name, x) => '<tr><td>' + name + '</td><td>' + x.first + ' мс</td><td>' + x.again + ' мс</td></tr>';
+    box.innerHTML = '<table><tr><th></th><th>первый раз</th><th>повторно</th></tr>' + row('JS', r.js) + row('wasm', r.wasm) + '</table>' +
+      '<p' + (r.same ? '' : ' class="bad"') + '>Результат JS и wasm: ' + (r.same ? 'одинаковый байт в байт' : 'РАЗНЫЙ') + '.</p>' +
+      '<p' + (itself ? '' : ' class="bad"') + '>wasm пересобрал сам себя: ' + (itself ? 'да, байт в байт' : 'НЕТ') + '.</p>';
+    document.title = ok ? 'PASS' : 'FAIL';
+  })().catch((e) => { box.textContent = String(e); box.className = 'bad'; document.title = 'FAIL'; });
+</script>
+</body>
+</html>

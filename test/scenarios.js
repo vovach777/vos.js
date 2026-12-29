@@ -215,11 +215,11 @@
   ];
 
   // Runs the list.  out(line) is called for each result; returns the number of failures.
-  async function runAll(term, worker, program, out) {
+  async function runAll(term, worker, program, out, converter) {
     let fatal = null, exitCode = null, note = '';
     const machine = root.VosMachine.connect(term, worker, {
       ready() {}, exit(code) { exitCode = code; }, fatal(m, stack) { fatal = m + '\n' + stack; }
-    });
+    }, converter);
     const buf = () => term.buffer.active;
     // The text from an absolute line to the cursor; wrapped lines are joined.
     const text = (a) => {

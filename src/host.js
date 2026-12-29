@@ -9,7 +9,7 @@
   //   ready() is the brake: while the page is behind with drawing, it returns a
   //   promise and the scheduler waits for it instead of making more output.
   // programs(name) -> { name, moduleBytes } | null, or a promise of it
-  // materialize(elf) -> the bytes of a wasm module
+  // materialize(elf) -> the bytes of a wasm module, or a promise of them
   function createHost(fs, io, programs, materialize) {
     const files = new Map();          // host descriptor -> open file | 'tty'
     let nextFd = 3;                   // 0, 1 and 2 are the terminal
@@ -45,8 +45,11 @@
       if (!n.isFile() || n.size < 20 || n.buf[0] !== 0x7F || n.buf[1] !== 0x45 || n.buf[2] !== 0x4C || n.buf[3] !== 0x46) return null;
       let b = built.get(n);
       if (!b || b.version !== n.version) {
-        b = { version: n.version, wasm: materialize(n.buf.slice(0, n.size)) };
-        built.set(n, b);
+        const now = b = { version: n.version, wasm: materialize(n.buf.slice(0, n.size)) };
+        built.set(n, now);
+        // the core wants the same array every time, and a failure is not kept
+        if (typeof now.wasm.then === 'function') now.wasm = now.wasm.then((w) => (now.wasm = w),
+          (e) => { if (built.get(n) === now) built.delete(n); throw e; });
       }
       return b.wasm;
     }
@@ -118,7 +121,8 @@
       spawn: noSystem,
       runSystem: noSystem,
 
-      openFiles: () => files.size      // for the tests: descriptors must not leak
+      openFiles: () => files.size,     // for the tests: descriptors must not leak
+      dispose: () => chan.port1.close()
     };
   }
 
