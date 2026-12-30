@@ -21,15 +21,21 @@ typedef struct { size_t size, pad[3]; } Head;   /* before each block; blocks are
 extern uint8_t __heap_base;
 static uintptr_t top;
 
+static int reach(uintptr_t at, size_t n)          /* the memory goes on for n bytes after at */
+{
+    uintptr_t have = __builtin_wasm_memory_size(0);
+    size_t more;
+    if (n > UINT32_MAX - 16 - at) return 0;
+    if (at + n <= have << 16 || have == 65536) return 1;
+    more = ((at + n - (have << 16)) >> 16) + 1;
+    return __builtin_wasm_memory_grow(0, more + 64) != SIZE_MAX || __builtin_wasm_memory_grow(0, more) != SIZE_MAX;
+}
 void *malloc(size_t n)
 {
-    uintptr_t at = top ? top : ((uintptr_t)&__heap_base + 15) & ~(uintptr_t)15, have = __builtin_wasm_memory_size(0);
-    if (n > UINT32_MAX - 32 - at) return NULL;
+    uintptr_t at = top ? top : ((uintptr_t)&__heap_base + 15) & ~(uintptr_t)15;
+    if (n > UINT32_MAX - 15) return NULL;
     n = (n + 15) & ~(size_t)15;
-    if (at + sizeof(Head) + n > have << 16 && have < 65536) {
-        size_t more = ((at + sizeof(Head) + n - (have << 16)) >> 16) + 1;
-        if (__builtin_wasm_memory_grow(0, more + 64) == SIZE_MAX && __builtin_wasm_memory_grow(0, more) == SIZE_MAX) return NULL;
-    }
+    if (n > UINT32_MAX - sizeof(Head) || !reach(at, sizeof(Head) + n)) return NULL;
     top = at + sizeof(Head) + n;
     ((Head *)at)->size = n;
     return (Head *)at + 1;
@@ -51,9 +57,16 @@ void *realloc(void *p, size_t n)
     size_t old = p ? ((Head *)p)[-1].size : 0;
     void *q;
     if (p && n <= old) return p;
-    free(p);                                    /* the last block grows in place */
+    if (p && (uintptr_t)p + old == top) {       /* the last block grows in place */
+        if (n > UINT32_MAX - 15) return NULL;
+        n = (n + 15) & ~(size_t)15;
+        if (!reach((uintptr_t)p, n)) return NULL;
+        top = (uintptr_t)p + n;
+        ((Head *)p)[-1].size = n;
+        return p;
+    }
     q = malloc(n);
-    if (q && q != p && p) memcpy(q, p, old);
+    if (q && p) memcpy(q, p, old);
     return q;
 }
 

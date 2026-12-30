@@ -144,6 +144,32 @@
       same(await run(t, 'tcc -c a.c && tcc -c b.c && tcc a.o b.o -o ab && ./ab; echo $?', 60000), '42');
       same(await run(t, 'tcc a.c b.c -o ab2 && ./ab2; echo $?', 60000), '42');
     }],
+    ['tcc: the source from a slow pipe and from the terminal, the output into a full pipe', async (t) => {
+      await run(t, "echo 'int main(void) { return 8; }' > m.c");
+      same(await run(t, '(head -c 9 m.c; sleep 0.3; tail -c +10 m.c) | tcc - -o p', 60000), '');
+      same(await run(t, './p; echo $?', 60000), '8');
+      t.send('tcc - -o p\r');
+      await t.sleep(300);
+      t.send('int main(void) { return 9; }\r\x04');
+      await t.wait(() => PROMPT.test(t.screen()), 10000, 'prompt after ^D');
+      same(await run(t, './p; echo $?', 60000), '9');
+      await run(t, "seq 9000 | sed 's/.*/int v&;/' > v.c");
+      same(await run(t, "tcc -E v.c | (sleep 0.3; grep -c '^int v')", 60000), '9000');
+    }],
+    ['tcc: during a long compilation other processes run and Ctrl-C works', async (t) => {
+      await run(t, "seq 9000 | sed 's/.*/extern int v&;/' > v.h; seq 150 | sed 's/.*/#include \"v.h\"/' > long.c");
+      await run(t, 'while sleep 0.02; do echo; done > ticks &');
+      const n = Number(await run(t, 'n=$(wc -l < ticks); tcc -c long.c; echo $(($(wc -l < ticks) - n))', 60000));
+      need(n >= 5, 'the other process had ' + n + ' turns');
+      await run(t, 'kill $!');
+      const from = t.mark(), t0 = Date.now();
+      t.send('tcc -c long.c; echo done $?\r');
+      await t.sleep(200);
+      t.send('\x03');
+      await t.wait(() => PROMPT.test(t.since(from)) && t.since(from).includes('\n'), 20000, 'prompt after ^C');
+      t.note(n + ' turns, ^C after ' + (Date.now() - t0 - 200) + ' ms');
+      need(!t.since(from).includes('done 0'), 'the compilation went on to its end');
+    }],
     ['tcc: errors of the compiler and of the linker, their status', async (t) => {
       await type(t, 'e.c', ['int main(void) { return x; }']);
       same(await run(t, 'tcc e.c -o e; echo $?; ls e', 60000),
