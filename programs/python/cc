@@ -1,0 +1,13 @@
+#!/bin/sh
+# The compiler for CPython's configure and for tools/build_python.sh: clang for wasm64, where long and pointers have 8 bytes,
+# as in the programs of tcc.  tools/build_python.sh then makes the addresses 32 bits wide.
+#   PY_TCC: the folder of tinycc, for the headers of LibPy.  VOS_LIBC: the folder with libvos.a.
+here=$(cd "$(dirname "$0")" && pwd); CLANG=${CLANG:-clang}
+link=1
+for a; do case $a in -c|-E|-S|-dumpmachine|-print-multiarch|--print-multiarch|--version|-v) link=;; esac; done
+if [ -n "$link" ]; then     # only the tests of configure link here
+    set -- "$@" -nostdlib -Wl,--no-entry -Wl,--no-gc-sections -Wl,--export-if-defined=main -L"$VOS_LIBC" "$VOS_LIBC/libvos.a"
+fi
+exec "$CLANG" --target=wasm64 -mbulk-memory -msign-ext -mnontrapping-fptoint -fno-strict-aliasing -fno-math-errno -nostdinc \
+    -D__VOS__ -Werror=implicit-function-declaration "$@" -isystem "$here/shim" -isystem "$("$CLANG" -print-resource-dir)/include" \
+    -isystem "$PY_TCC/lib/py/libpy/include" -isystem "$PY_TCC/include"

@@ -47,6 +47,12 @@ async function load(name) {
   return r;
 }
 
+// The files of python3 are kept packed: 47 MB of wasm would not fit into the repository otherwise.
+async function loadGz(name) {
+  const r = new Response((await load(name)).body.pipeThrough(new DecompressionStream('gzip')));
+  return new Uint8Array(await r.arrayBuffer());
+}
+
 // A tar (ustar, files only) into the file system
 function untar(fs, tar) {
   const str = (at, n) => { const b = tar.subarray(at, at + n), z = b.indexOf(0); return new TextDecoder().decode(z < 0 ? b : b.subarray(0, z)); };
@@ -63,18 +69,21 @@ function makeFs(busybox, tccLib) {
   const fs = new self.VosMemFs.MemFs();
   for (const d of ['/bin', '/dev', '/etc', HOME, '/tmp']) fs.mkdir(d);
   fs.chmod('/tmp', 0o1777);
-  for (const d of ['null', 'zero', 'tty']) fs.mkdev('/dev/' + d, d);
+  for (const d of ['null', 'zero', 'tty', 'urandom']) fs.mkdev('/dev/' + d, d);
+  fs.symlink('urandom', '/dev/random');
   fs.writeFile('/bin/busybox', busybox, 0o755, true);
   for (const a of APPLETS) fs.symlink('busybox', '/bin/' + a);
   untar(fs, tccLib);
   fs.writeFile('/bin/tcc', 'tcc.wasm is fetched on the first run.\n', 0o755);
+  fs.writeFile('/bin/python3', 'python.wasm is fetched on the first run.\n', 0o755);
+  fs.symlink('python3', '/bin/python');
   fs.writeFile('/etc/passwd', 'root:x:0:0:root:' + HOME + ':/bin/sh\n');
   fs.writeFile('/etc/group', 'root:x:0:\n');
   fs.writeFile(HOME + '/readme.txt',
     'BusyBox sh, compiled by tinycc into WebAssembly, runs in this page.\n' +
     'Files live in memory and are gone when the page is closed.\n\n' +
     'Try:  ls /bin | wc -l      (echo b; echo a) | sort      vi readme.txt\n' +
-    '      tcc hello.c -o hello && ./hello\n');
+    '      tcc hello.c -o hello && ./hello      python3 -c "print(6*7)"\n');
   fs.writeFile(HOME + '/hello.c',
     '#include <stdio.h>\n\nint main(void) {\n    printf("Hello from tcc in the browser\\n");\n    return 0;\n}\n');
   return fs;
@@ -95,24 +104,29 @@ const converters = {
   }
 };
 
-let busybox = null, tcc = null, fs = null, core = null;
+let busybox = null, tcc = null, python = null, fs = null, core = null;
 
 async function start(msg) {
   io.rows = msg.rows;
   io.cols = msg.cols;
   if (!busybox) {
-    const [bb, lib] = await Promise.all([msg.program ? fetch(msg.program) : load('busybox.wasm'), load('tcc-lib.tar.gz')]);
-    const tar = new Response(lib.body.pipeThrough(new DecompressionStream('gzip')));
+    const [bb, tar] = await Promise.all([msg.program ? fetch(msg.program) : load('busybox.wasm'), loadGz('tcc-lib.tar.gz')]);
     busybox = new Uint8Array(await bb.arrayBuffer());
-    fs = makeFs(busybox, new Uint8Array(await tar.arrayBuffer()));
+    fs = makeFs(busybox, tar);
   }
   const program = { name: 'busybox', moduleBytes: busybox };
   const programs = (name) => {
     if (APPLETS.has(name)) return program;
-    if (name !== 'tcc') return null;
-    return tcc || load('tcc.wasm').then((r) => r.arrayBuffer())
-      .then((b) => (tcc = { name: 'tcc', moduleBytes: new Uint8Array(b) }))
-      .catch((e) => { io.write(new TextEncoder().encode(e.message + '\r\n')); return null; });
+    const failed = (e) => { io.write(new TextEncoder().encode(e.message + '\r\n')); return null; };
+    if (name === 'tcc') {
+      return tcc || load('tcc.wasm').then((r) => r.arrayBuffer())
+        .then((b) => (tcc = { name: 'tcc', moduleBytes: new Uint8Array(b) })).catch(failed);
+    }
+    if (name === 'python3' || name === 'python') {
+      return python || Promise.all([loadGz('python.wasm.gz'), loadGz('python-lib.tar.gz')])
+        .then(([wasm, lib]) => { untar(fs, lib); return (python = { name: 'python3', moduleBytes: wasm }); }).catch(failed);
+    }
+    return null;
   };
   const host = self.VosHost.createHost(fs, io, programs, converters[msg.converter] || converters.js);
   core = self.WasmGenCore.create(host, {

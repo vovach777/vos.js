@@ -265,6 +265,10 @@
       if (n.isDirectory()) fail('EISDIR');
       if (n.isCharacterDevice()) {
         if (n.dev === 'zero') { buf.fill(0, off, off + len); return len; }
+        if (n.dev === 'urandom') {                      // the browser gives 64 KiB at a time
+          for (let i = 0; i < len; i += 65536) crypto.getRandomValues(buf.subarray(off + i, off + Math.min(len, i + 65536)));
+          return len;
+        }
         return 0;                                       // null
       }
       const at = pos === undefined || pos === null ? f.pos : pos;

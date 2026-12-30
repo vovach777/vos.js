@@ -30,7 +30,7 @@
     ['echo hi | cat', async (t) => same(await run(t, 'echo hi | cat'), 'hi')],
     ['ls', async (t) => {
       need((await run(t, 'ls')).includes('readme.txt'), 'no readme.txt');
-      same(await run(t, 'ls /bin/busybox /dev'), '/bin/busybox\n\n/dev:\nnull  tty   zero');
+      same(await run(t, 'ls /bin/busybox /dev'), '/bin/busybox\n\n/dev:\nnull     random   tty      urandom  zero');
     }],
     ['history: arrow up repeats', async (t) => {
       same(await run(t, 'echo $((6*7))'), '42');
@@ -216,6 +216,43 @@
       await type(t, 'sj.c', ['#include <setjmp.h>', 'jmp_buf b;', 'int main(void) { int x = setjmp(b); return x; }']);
       const s = await run(t, 'tcc sj.c -o sj && ./sj; echo $?', 60000);
       need(s.includes('ISO C 7.13.1.1') && !s.endsWith('\n0'), s);
+    }],
+    ['python3: print; the first run fetches it', async (t) => {
+      const at = [Date.now()];
+      for (let i = 0; i < 2; i++) { same(await run(t, "python3 -c 'print(6*7)'", 120000), '42'); at.push(Date.now()); }
+      t.note('first run ' + (at[1] - at[0]) + ' ms, the second ' + (at[2] - at[1]) + ' ms');
+    }],
+    ['python3: a traceback and the exit status', async (t) => {
+      await type(t, 'z.py', ['import sys', 'print("до", 2**70, 0.1 + 0.2)', 'sys.stdout.flush()', '1/0']);
+      same(await run(t, 'python3 z.py; echo $?', 60000), 'до 1180591620717411303424 0.30000000000000004\n' +
+        'Traceback (most recent call last):\n  File "/root/z.py", line 4, in <module>\n    1/0\n    ~^~\n' +
+        'ZeroDivisionError: division by zero\n1');
+    }],
+    ['python3: subprocess runs sh, tcc and what tcc made', async (t) => {
+      await type(t, 'p.py', ['import subprocess as s',
+        'print(s.check_output("echo b; echo a", shell=True, text=True).split())',
+        'print(s.run("sort | tr a-z A-Z", shell=True, input="y\\nx\\n", capture_output=True, text=True).stdout.split())',
+        'open("q.c", "w").write("#include <stdio.h>\\nint main(void) { printf(\\"%d\\", 6*7); return 5; }")',
+        's.run(["tcc", "q.c", "-o", "q"], check=True)',
+        'r = s.run(["./q"], capture_output=True); print(r.returncode, r.stdout)']);
+      same(await run(t, 'python3 p.py', 60000), "['b', 'a']\n['X', 'Y']\n5 b'42'");
+    }],
+    ['python3: json, re, gzip, sha256, decimal, datetime', async (t) => {
+      await type(t, 'm.py', ['import json, re, gzip, hashlib, decimal, datetime',
+        'print(json.loads(json.dumps({"a": [1, 2.5, None]})), re.sub(r"(\\w)(\\w)", r"\\2\\1", "abcd"))',
+        'print(gzip.decompress(gzip.compress(b"abc" * 999)) == b"abc" * 999, hashlib.sha256(b"").hexdigest()[:8])',
+        'print(decimal.Decimal(1) / 7, datetime.date(2026, 12, 30).isoformat())']);
+      same(await run(t, 'python3 m.py', 60000), "{'a': [1, 2.5, None]} badc\nTrue e3b0c442\n0.1428571428571428571428571429 2026-12-30");
+    }],
+    ['python3: the prompt, Ctrl-C in a loop and in sleep, Ctrl-D', async (t) => {
+      const from = t.mark(), ask = (ms) => t.wait(() => />>> $/.test(t.since(from)), ms || 20000, '>>>');
+      t.send('python3\r'); await ask();
+      for (const line of ['while 1: pass\r\r', 'import time; time.sleep(20)\r']) {
+        t.send(line); await t.sleep(700);
+        t.send('\x03'); await t.wait(() => /KeyboardInterrupt\n>>> $/.test(t.since(from)), 5000, 'KeyboardInterrupt');
+      }
+      t.send('5 + 2\r'); await t.wait(() => /\n7\n>>> $/.test(t.since(from)), 5000, '7');
+      t.send('\x04'); await t.wait(() => PROMPT.test(t.since(from)), 5000, 'prompt after ^D');
     }],
     ['tcc: 4000 functions, 36000 lines', async (t) => {
       await type(t, 'gen.awk', ['BEGIN {', '  print "#include <stdio.h>"', '  for (i = 0; i < 4000; i++) {',

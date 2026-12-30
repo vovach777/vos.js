@@ -1,0 +1,12 @@
+#ifndef VOS_SYS_SELECT_H
+#define VOS_SYS_SELECT_H
+#include <sys/time.h>
+#include <signal.h>
+#define FD_SETSIZE 1024
+typedef struct { unsigned long fds_bits[FD_SETSIZE / 64]; } fd_set;
+#define FD_ZERO(s) do { int __i; for (__i = 0; __i < FD_SETSIZE / 64; __i++) (s)->fds_bits[__i] = 0; } while (0)
+#define FD_SET(d, s) ((void)((s)->fds_bits[(d) / 64] |= 1UL << (d) % 64))
+#define FD_CLR(d, s) ((void)((s)->fds_bits[(d) / 64] &= ~(1UL << (d) % 64)))
+#define FD_ISSET(d, s) ((int)((s)->fds_bits[(d) / 64] >> (d) % 64 & 1))
+int select(int, fd_set *, fd_set *, fd_set *, struct timeval *);
+#endif

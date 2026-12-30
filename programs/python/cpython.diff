@@ -1,0 +1,44 @@
+--- a/Include/cpython/pystate.h	2026-12-30 14:23:44.452884868 +0000
++++ b/Include/cpython/pystate.h	2026-12-30 14:23:44.776081120 +0000
+@@ -258,7 +258,10 @@
+ #    define C_RECURSION_LIMIT 500
+ #  endif
+ #else
+-#  if defined(__wasi__)
++#  if defined(__VOS__)
++     // a browser gives a worker about 1 MB of stack, and running out of it ends the program
++#    define C_RECURSION_LIMIT 500
++#  elif defined(__wasi__)
+ #    define C_RECURSION_LIMIT 500
+ #  elif defined(__s390x__)
+ #    define C_RECURSION_LIMIT 800
+--- a/Parser/parser.c	2026-12-30 14:23:44.616884878 +0000
++++ b/Parser/parser.c	2026-12-30 14:23:44.778833550 +0000
+@@ -7,7 +7,9 @@
+ #  define D(x)
+ #endif
+ 
+-#ifdef __wasi__
++#if defined(__VOS__)
++#  define MAXSTACK 3000
++#elif defined(__wasi__)
+ #  define MAXSTACK 4000
+ #else
+ #  define MAXSTACK 6000
+--- a/Include/internal/pycore_emscripten_signal.h
++++ b/Include/internal/pycore_emscripten_signal.h
+@@ -15,6 +15,14 @@
+ 
+ extern int Py_EMSCRIPTEN_SIGNAL_HANDLING;
+ 
++#elif defined(__VOS__)
++
++// The worker has one thread: from time to time the interpreter gives it back to the core.
++extern int vos_left;
++void os_sleep(void);
++#define _Py_CHECK_EMSCRIPTEN_SIGNALS()
++#define _Py_CHECK_EMSCRIPTEN_SIGNALS_PERIODICALLY() do { if (--vos_left < 0) { vos_left = VOS_PERIOD; os_sleep(); } } while (0)
++
+ #else
+ 
+ #define _Py_CHECK_EMSCRIPTEN_SIGNALS()

@@ -1,0 +1,50 @@
+diff --git a/lib/wasm/wasm_libc.c b/lib/wasm/wasm_libc.c
+index 82276c73..cfa113ae 100644
+--- a/lib/wasm/wasm_libc.c
++++ b/lib/wasm/wasm_libc.c
+@@ -1519,9 +1519,34 @@ __attribute__((weak)) void __wasmgen_atexit(void)
+ __attribute__((weak)) int ferror(void *f) { int fd; WFile *wf = get_file((int)(long)f, &fd); return wf ? wf->err : 0; }
+ __attribute__((weak)) int feof(void *f) { int fd; WFile *wf = get_file((int)(long)f, &fd); return wf ? wf->eof : 0; }
+ __attribute__((weak)) void clearerr(void *f) { int fd; WFile *wf = get_file((int)(long)f, &fd); if (wf) { wf->err = 0; wf->eof = 0; } }
+-__attribute__((weak)) void rewind(void *f) { int fd; get_file((int)(long)f, &fd); lseek(fd, 0, 0); }
+-__attribute__((weak)) int fseek(void *f, long off, int whence) { int fd; WFile *wf = get_file((int)(long)f, &fd); if (fd < 0) return -1; if (wf) { wf->rpos = wf->rlen = 0; wf->ungot = -1; wf->eof = 0; } return lseek(fd, off, whence) < 0 ? -1 : 0; }
+-__attribute__((weak)) long ftell(void *f) { int fd; WFile *wf = get_file((int)(long)f, &fd); if (fd < 0) return -1; return lseek(fd, 0, 1) - (wf ? (long)(wf->rlen - wf->rpos) : 0); }
++/* Where the program is: the kernel is ahead by what was read and not taken, and behind by
++   what is written and not flushed. */
++__attribute__((weak)) long ftell(void *f)
++{
++    int fd; WFile *wf = get_file((int)(long)f, &fd);
++    long at;
++    if (fd < 0) return -1;
++    at = lseek(fd, 0, 1);
++    if (at < 0 || !wf) return at;
++    return at - (long)(wf->rlen - wf->rpos) - (wf->ungot >= 0) + (long)wf->wlen;
++}
++__attribute__((weak)) int fseek(void *f, long off, int whence)
++{
++    int fd; WFile *wf = get_file((int)(long)f, &fd);
++    if (fd < 0) return -1;
++    if (wf) {
++        if (whence == 1) {                  /* SEEK_CUR counts from ftell() */
++            long at = ftell(f);
++            if (at < 0) return -1;
++            off += at; whence = 0;
++        }
++        if (wfile_flush(fd, wf) < 0) return -1;
++    }
++    if (lseek(fd, off, whence) < 0) return -1;
++    if (wf) { wf->rpos = wf->rlen = 0; wf->ungot = -1; wf->eof = 0; }
++    return 0;
++}
++__attribute__((weak)) void rewind(void *f) { fseek(f, 0, 0); clearerr(f); }
+ 
+ __attribute__((weak)) size_t fread(void *ptr, size_t sz, size_t n, void *f)
+ {
+@@ -1530,6 +1555,7 @@ __attribute__((weak)) size_t fread(void *ptr, size_t sz, size_t n, void *f)
+     unsigned char *p = (unsigned char *)ptr;
+     if (fd < 0 || !sz || !n) return 0;
+     if (wf) {
++        if (wf->ungot >= 0) { p[got++] = (unsigned char)wf->ungot; wf->ungot = -1; }
+         while (got < want && wf->rpos < wf->rlen) p[got++] = wf->rbuf[wf->rpos++];
+         while (got < want) {
+             ssize_t r = read(fd, wf->rbuf, FBUF);
