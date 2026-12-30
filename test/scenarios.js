@@ -244,6 +244,24 @@
         'print(decimal.Decimal(1) / 7, datetime.date(2026, 12, 30).isoformat())']);
       same(await run(t, 'python3 m.py', 60000), "{'a': [1, 2.5, None]} badc\nTrue e3b0c442\n0.1428571428571428571428571429 2026-12-30");
     }],
+    ['python3: sqlite3, a rollback, a function in Python, a file, Ctrl-C in a query', async (t) => {
+      await type(t, 's.py', ['import sqlite3', 'c = sqlite3.connect("s.db")',
+        'print(c.execute("pragma journal_mode=wal").fetchone(), c.execute("create table t(i integer primary key, s)").rowcount)',
+        'c.executemany("insert into t(s) values(?)", (("я" * (i % 7),) for i in range(3000))); c.commit()',
+        'try:', '    with c: c.execute("delete from t"); raise ValueError', 'except ValueError: pass',
+        'c.create_function("f", 1, lambda x: len(x) * 10)',
+        'print(c.execute("select f(s), count(*) from t group by 1 order by 1 limit 2").fetchall()); c.close()',
+        'c = sqlite3.connect("s.db"); print(c.execute("select count(*), max(s) from t").fetchone(), flush=True)',
+        'try: c.execute("with recursive q(i) as (select 1 union all select i+1 from q) select max(i) from q").fetchone()',
+        'except KeyboardInterrupt: print("stopped", c.execute("pragma integrity_check").fetchone())']);
+      const from = t.mark();
+      t.send('python3 s.py\r');
+      await t.wait(() => /\(3000, /.test(t.since(from)), 60000, 'the rows');
+      await t.sleep(300);
+      t.send('\x03');
+      await t.wait(() => PROMPT.test(t.since(from)), 5000, 'prompt after ^C');
+      same(t.since(from).split('\n').slice(1, 5).join('\n'), "('delete',) -1\n[(0, 429), (10, 429)]\n(3000, 'яяяяяя')\n^Cstopped ('ok',)");
+    }],
     ['python3: the prompt, Ctrl-C in a loop and in sleep, Ctrl-D', async (t) => {
       const from = t.mark(), ask = (ms) => t.wait(() => />>> $/.test(t.since(from)), ms || 20000, '>>>');
       t.send('python3\r'); await ask();

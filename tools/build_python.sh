@@ -28,6 +28,8 @@ fetch musl-1.2.6.tar.gz d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f8
     http://archive.ubuntu.com/ubuntu/pool/universe/m/musl/musl_1.2.6.orig.tar.gz
 fetch zlib-1.3.1.tar.gz 9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23 \
     https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz
+fetch sqlite-amalgamation-3520000.zip 45d0fea15971dd1300e5b509f48ca134621e10d9297713b64618fbca21b325fa \
+    https://sqlite.org/2026/sqlite-amalgamation-3520000.zip
 
 if [ -z "${TINYCC:-}" ]; then
     TINYCC=$WORK/tinycc
@@ -45,10 +47,13 @@ export CLANG=${CLANG:-clang}
 AR=${LLVM_AR:-llvm-ar}
 C=$here/clang
 
-say "C library: the port, parts of musl, zlib"
+say "C library: the port, parts of musl, zlib, SQLite"
 rm -rf "$VOS_LIBC"; mkdir -p "$VOS_LIBC/o" "$VOS_LIBC/zlib"
 [ -d "$WORK/musl-1.2.6" ] || tar --no-same-owner -xf "$WORK/src/musl-1.2.6.tar.gz" -C "$WORK"
 [ -d "$WORK/zlib-1.3.1" ] || tar --no-same-owner -xf "$WORK/src/zlib-1.3.1.tar.gz" -C "$WORK"
+SQ=$WORK/sqlite-amalgamation-3520000
+[ -d "$SQ" ] || python3 -m zipfile -e "$WORK/src/sqlite-amalgamation-3520000.zip" "$WORK"
+grep -q vos_sql_tick "$SQ/sqlite3.c" || patch -s -p1 -d "$SQ" < "$here/sqlite.diff"
 O="-O2 -w -ffreestanding"
 double() {  # name source: the C of tcc, where long double is double and clang has 128 bits
     "$CC" $O -E -P "$2" -o "$VOS_LIBC/o/$1.0.i"
@@ -82,6 +87,10 @@ done
 for f in adler32 compress crc32 deflate infback inffast inflate inftrees trees uncompr zutil; do
     "$CC" -O2 -w -c -DHAVE_UNISTD_H "$WORK/zlib-1.3.1/$f.c" -o "$VOS_LIBC/zlib/$f.o"
 done
+# No WAL: it wants memory that two processes share.  PRAGMA journal_mode=WAL answers "delete".
+"$CC" -O2 -w -c -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_WAL -DHAVE_LOCALTIME_R=1 -DHAVE_USLEEP=1 \
+    "$SQ/sqlite3.c" -o "$VOS_LIBC/sqlite3.o"
+$AR rcs "$VOS_LIBC/libsqlite3.a" "$VOS_LIBC/sqlite3.o"
 $AR rcs "$VOS_LIBC/libvos.a" "$VOS_LIBC"/o/*.o
 $AR rcs "$VOS_LIBC/libz.a" "$VOS_LIBC"/zlib/*.o
 echo 'typedef int it_is_in_libvos_a;' > "$VOS_LIBC/empty.c"
@@ -108,6 +117,7 @@ rm -rf "$B"; mkdir -p "$B"
 export MODULE_BUILDTYPE=static
 (cd "$B" && CONFIG_SITE=$here/config.site CC=$CC AR=$AR RANLIB=true READELF=true PKG_CONFIG=false CPPFLAGS=$D OPT="-DNDEBUG -O2 -w" \
     ZLIB_CFLAGS="-I$WORK/zlib-1.3.1" ZLIB_LIBS=-lz \
+    LIBSQLITE3_CFLAGS="-I$SQ" LIBSQLITE3_LIBS=-lsqlite3 \
     "$S/configure" --host=wasm32-unknown-linux --build=x86_64-pc-linux-gnu --with-build-python="$N/python" \
     --prefix=/usr --disable-ipv6 --disable-shared --without-ensurepip --without-computed-gotos \
     --disable-test-modules > configure.log 2>&1) || { tail -n 5 "$B/configure.log"; exit 1; }
@@ -122,7 +132,7 @@ for f in malloc __cs_suspend vos_signal wasmgen_heap_base wasmgen_heap_size wasm
 done
 (cd "$B" && "$CLANG" --target=wasm64 -nostdlib -Wl,--no-entry -Wl,--stack-first -Wl,-z,stack-size=8388608 -Wl,--strip-debug \
     $EXPORT "$VOS_LIBC"/entry.o "$VOS_LIBC"/start.o python_main.o \
-    libpython3.12.a $MODLIBS "$VOS_LIBC/libz.a" "$VOS_LIBC/libvos.a" -o python64.wasm)
+    libpython3.12.a $MODLIBS "$VOS_LIBC/libsqlite3.a" "$VOS_LIBC/libz.a" "$VOS_LIBC/libvos.a" -o python64.wasm)
 "${WASM_OPT:-wasm-opt}" "$B/python64.wasm" --enable-memory64 --enable-bulk-memory --enable-mutable-globals --enable-sign-ext \
     --enable-nontrapping-float-to-int --memory64-lowering --asyncify --pass-arg=asyncify-ignore-imports -O2 \
     --strip-producers --strip-target-features -o "$B/python32.wasm"

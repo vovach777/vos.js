@@ -9,6 +9,7 @@
 | `bin/wasmmat.wasm`, `test/wasmmat.elf.gz`, `src/wasmmat.js` | перенос `tools/wasmmat.py` из tinycc на C и на JavaScript | LGPL-2.1 | `programs/wasmmat`, `src/wasmmat.js`; оригинал там же |
 | `bin/python.wasm.gz`, `bin/python-lib.tar.gz` | CPython 3.12.8 и его библиотека на Python, с expat, libmpdec и HACL* внутри | PSF, `licenses/cpython-PSF.txt`; у вложенных свои, в их исходниках | https://github.com/python/cpython, тег v3.12.8; правки, настройка и порт: `programs/python`; сборка: `tools/build_python.sh` |
 | `bin/python.wasm.gz` | из musl 1.2.6: математика и строки `wchar_t`; zlib 1.3.1; библиотека C из tinycc | MIT; zlib; LGPL-2.1 | адреса и суммы в `tools/build_python.sh`, `programs/wasm-libc-stdio.patch` |
+| `bin/python.wasm.gz` | SQLite 3.52.0 | общественное достояние | https://sqlite.org/2026/sqlite-amalgamation-3520000.zip; правка `programs/python/sqlite.diff` |
 | `core/` | ядро: `tools/wasmcore.js`, `wasmproc.js`, `wasmterm.js` из tinycc | лицензия репозитория tinycc, LGPL-2.1 | там же, и `programs/wasmcore-exec.patch` |
 | `vendor/xterm/` | `@xterm/xterm` 6.0.0 и `@xterm/addon-fit` 0.11.0 | MIT, `vendor/xterm/LICENSE`, `LICENSE.addon-fit` | https://github.com/xtermjs/xterm.js |
 

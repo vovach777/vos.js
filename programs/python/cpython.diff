@@ -42,3 +42,61 @@
  #else
  
  #define _Py_CHECK_EMSCRIPTEN_SIGNALS()
+--- a/Modules/_sqlite/util.c
++++ b/Modules/_sqlite/util.c
+@@ -113,6 +113,27 @@
+     Py_XDECREF(exc);
+ }
+ 
++#ifdef __VOS__
++/* One thread for all programs: a long query stops at times, so that others and Ctrl-C get their turn.  A handler that
++   raises ends the query, and its exception is the one the caller sees. */
++extern int vos_sql_left;
++void os_sleep(void);
++static PyObject *stopped_by;
++
++int
++_pysqlite_vos_tick(void)
++{
++    vos_sql_left = 20000;
++    os_sleep();
++    PyGILState_STATE gilstate = PyGILState_Ensure();
++    if (PyErr_CheckSignals() < 0) {
++        Py_XSETREF(stopped_by, PyErr_GetRaisedException());
++    }
++    PyGILState_Release(gilstate);
++    return stopped_by != NULL;
++}
++#endif
++
+ /**
+  * Checks the SQLite error code and sets the appropriate DB-API exception.
+  * Returns the error code (0 means no error occurred).
+@@ -121,6 +142,13 @@
+ _pysqlite_seterror(pysqlite_state *state, sqlite3 *db)
+ {
+     int errorcode = sqlite3_errcode(db);
++#ifdef __VOS__
++    if (stopped_by != NULL) {
++        PyErr_SetRaisedException(stopped_by);
++        stopped_by = NULL;
++        return errorcode;
++    }
++#endif
+     PyObject *exc_class = get_exception_class(state, errorcode);
+     if (exc_class == NULL) {
+         // No new exception need be raised; just pass the error code
+--- a/Modules/_sqlite/module.c
++++ b/Modules/_sqlite/module.c
+@@ -683,6 +683,11 @@
+         return -1;
+     }
+ 
++#ifdef __VOS__
++    extern int (*vos_sql_tick)(void);
++    extern int _pysqlite_vos_tick(void);
++    vos_sql_tick = _pysqlite_vos_tick;
++#endif
+     int rc = sqlite3_initialize();
+     if (rc != SQLITE_OK) {
+         PyErr_SetString(PyExc_ImportError, sqlite3_errstr(rc));

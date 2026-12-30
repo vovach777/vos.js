@@ -11,7 +11,7 @@ import sys
 
 # Tests, windows on a screen, installers, and what cannot work without a missing module.
 SKIP_DIRS = {"__pycache__", "test", "tests", "idlelib", "tkinter", "turtledemo", "ensurepip", "lib2to3", "venv",
-             "dbm", "curses", "ctypes", "sqlite3", "msilib", "distutils"}
+             "dbm", "curses", "ctypes", "msilib", "distutils"}
 SKIP_FILES = {"turtle.py", "antigravity.py", "msvcrt.py", "_aix_support.py", "_osx_support.py",
               "_ios_support.py", "nturl2path.py"}
 
