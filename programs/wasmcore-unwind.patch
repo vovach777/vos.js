@@ -1,0 +1,60 @@
+A module of `wasmmat -O1` saves its frames when a call returns suspended, so the core returns the
+suspension to it instead of throwing it through.  And a process that is suspended after main() has
+returned (in the functions of atexit) goes on from there.
+--- a/tools/wasmcore.js
++++ b/tools/wasmcore.js
+@@ -822,6 +822,8 @@
+         throw new Error('wasm host: no function for signal handler 0x' +
+           BigInt.asUintN(64, act.handler).toString(16));
+       exp[name](BigInt(s));
++      if (meta.copy_stack && meta.copy_stack.unwind === 'return' && exp.__cs_suspend.value)
++        throw HOST_SUSPEND;       // the handler was suspended and has saved its frames
+     } finally {
+       signalDeliveryDepth--;
+       sigMask = saved;
+@@ -2003,8 +2005,13 @@
+         throw new Error(`wasm host: import ${imp.cfunc || imp.name} is not supported in the host`);
+       }
+       const result = imp.result;
++      // An optimized module (wasmmat.py -O1) saves its frames on the way out of a
++      // suspended call, so the suspension has to reach it as a return, not a throw.
++      const cs = p.moduleRec.meta.copy_stack, unwinds = !!cs && cs.unwind === 'return';
+       imports.env[imp.name] = (...args) => {
+-        const r = fn(...args);
++        let r;
++        try { r = fn(...args); }
++        catch (e) { if (!unwinds || e !== HOST_SUSPEND) throw e; r = 0; }
+         if (result === 'void' || result === undefined || result === '') return undefined;
+         if (result === 'f64' || result === 'f32' || result === 'double' || result === 'float')
+           return Number(r);
+@@ -2429,6 +2436,7 @@
+       procBox: made.box, instanceReleased: false
+     };
+     child.fresh = false;
++    child.returned = p.returned;
+     child.resuming = true;
+     child.pending = { kind: 'fork', role: 'child' };
+     child.status = 'ready';
+@@ -2466,6 +2474,7 @@
+       }
+     }
+     p.fresh = true;
++    p.returned = null;
+     p.resuming = false;
+     p.status = 'ready';
+   }
+@@ -2499,10 +2508,13 @@
+         }
+         const entry = meta.entry;
+         if (!exp[entry]) throw new Error(`entry ${entry} is not exported`);
+-        r = exp[entry](...p.entryArgs);
++        // main() may have returned already: then the frames are those of atexit
++        r = p.returned ? p.returned.value : exp[entry](...p.entryArgs);
+       }
+       if (p.resuming) return;       // suspended inside fork/exec/blocking call
++      p.returned = { value: r };
+       if (meta.atexit && exp[meta.atexit]) exp[meta.atexit]();
++      if (p.resuming) return;
+       const code = r === undefined ? 0 : Number(BigInt.asIntN(64, BigInt(r))) & 0xff;
+       sched.finish(p, code, 0);
+     } catch (e) {

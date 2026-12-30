@@ -4,7 +4,7 @@
   'use strict';
 
   // moduleBytes: what a converter makes of wasmmat.elf
-  // -> (elf, { copyStack, yieldLoops, stackSize }) -> a promise of the wasm bytes
+  // -> (elf, { copyStack, yieldLoops, stackSize, optimize }) -> a promise of the wasm bytes
   function create(moduleBytes) {
     const fs = new root.VosMemFs.MemFs();
     let runs = 0;
@@ -14,6 +14,7 @@
       const io = { rows: 24, cols: 80, ready: () => null, write: (b) => said.push(new TextDecoder().decode(b)) };
       const host = root.VosHost.createHost(fs, io, () => null, () => null);
       const argv = ['wasmmat', input, '-o', output];
+      if (opts.optimize) argv.push('-O1');
       if (opts.copyStack) argv.push('--copy-stack');
       if (opts.yieldLoops) argv.push('--yield-loops', String(opts.yieldLoops));
       if (opts.stackSize) argv.push('--stack', String(opts.stackSize));

@@ -5,7 +5,7 @@
    Compiled by py-tcc and materialized, it is itself such a module, and then writes its own bytes again.
    For the page clang builds it (clang/build.sh): there long, size_t and pointers have 4 bytes.
 
-       wasmmat prog.elf -o prog.wasm [--stack N] [--copy-stack] [--yield-loops N]
+       wasmmat prog.elf -o prog.wasm [-O1] [--stack N] [--copy-stack] [--yield-loops N]
 
    Names are those of wasmmat.py, so that a change there is easy to repeat here; what the code means is in
    docs/WASMGEN.md of tinycc.  The heap of the wasm C library is 64 MB, so the instructions of only one function
@@ -23,7 +23,7 @@
 enum {
     I32 = 0x7F, I64 = 0x7E, F64 = 0x7C, VOID = 0x40, FUNCREF = 0x70, UNREACHABLE = 0x00, BLOCK = 0x02, LOOP = 0x03,
     IF = 0x04, ELSE = 0x05, END = 0x0B, BR = 0x0C, BR_IF = 0x0D, BR_TABLE = 0x0E, RETURN = 0x0F, CALL = 0x10,
-    DROP = 0x1A, LOCAL_GET = 0x20, LOCAL_SET = 0x21, GLOBAL_GET = 0x23, GLOBAL_SET = 0x24, I64_LOAD = 0x29,
+    DROP = 0x1A, LOCAL_GET = 0x20, LOCAL_SET = 0x21, LOCAL_TEE = 0x22, GLOBAL_GET = 0x23, GLOBAL_SET = 0x24, I64_LOAD = 0x29,
     F32_LOAD = 0x2A, F64_LOAD = 0x2B, I64_LOAD8_S = 0x30, I64_LOAD8_U = 0x31, I64_LOAD16_S = 0x32,
     I64_LOAD16_U = 0x33, I64_LOAD32_S = 0x34, I64_LOAD32_U = 0x35, I64_STORE = 0x37, F32_STORE = 0x38,
     F64_STORE = 0x39, I64_STORE8 = 0x3C, I64_STORE16 = 0x3D, I64_STORE32 = 0x3E, I32_CONST = 0x41, I64_CONST = 0x42,
@@ -112,6 +112,13 @@ static void *anew(size_t count, size_t size)
     return memset(p, 0, n);
 }
 #define ANEW(T, count) ((T *)anew(count, sizeof(T)))
+typedef struct { Block *at; size_t n; } Mark;   /* what was taken after mark() is given back by release() */
+static Mark mark(void) { Mark x; x.at = arena_at; x.n = arena_at ? arena_at->n : 0; return x; }
+static void release(Mark x)
+{
+    if (x.at) { arena_at = x.at; arena_at->n = x.n; }
+    else arena_reset();
+}
 
 /* ---------------------------------------------------------------- bytes */
 
@@ -146,7 +153,11 @@ static void keep(Pieces *to, const void *p, size_t n)
 static void room(size_t k)
 {
     if (c->n + k <= c->cap) return;
-    if (c->paged && c->n >= 65536) { keep(&paged, c->b, c->n); c->n = 0; }
+    if (c->paged && c->n >= 65536) {            /* the end stays: get() and address() may take it back */
+        keep(&paged, c->b, c->n - 64);
+        memcpy(c->b, c->b + c->n - 64, 64);
+        c->n = 64;
+    }
     if (c->n + k <= c->cap) return;
     c->cap = c->n + k + c->cap / 2 + 256;
     c->b = check(realloc(c->b, c->cap));
@@ -168,8 +179,42 @@ static void i32c(int64_t v) { op(I32_CONST); s((int32_t)(uint32_t)v); }
 static void i64c(int64_t v) { op(I64_CONST); s(v); }
 static void f64bits(uint64_t v) { int i; op(F64_CONST); for (i = 0; i < 64; i += 8) op(v >> i & 0xFF); }
 static void f64c(double x) { uint64_t v; memcpy(&v, &x, 8); f64bits(v); }
-static void get(int i) { op(LOCAL_GET); u(i); }
-static void set(int i) { op(LOCAL_SET); u(i); }
+
+/* -O1: a value that is read right after it is written stays on the stack */
+static struct {
+    int on;
+    uint64_t from, to;                          /* the last local.set; places are counted from the start of the code */
+    int local, ndying, dying[2];                /* dying: locals whose last read is in this instruction */
+    uint64_t flag;                              /* the end of the last i64.extend_i32_u of a comparison */
+    uint64_t plus_from, plus_to;                /* the last `i64.const plus; i64.add` */
+    uint32_t plus;
+} last;
+#define HERE (paged.size + c->n)
+static void last_reset(int on) { memset(&last, 0, sizeof last); last.on = on; }
+static void get(int i)
+{
+    if (last.on && last.to == HERE && last.local == i && last.to) {
+        int k = 0;
+        while (k < last.ndying && last.dying[k] != i) k++;
+        if (k < last.ndying) c->n -= last.to - last.from;
+        else c->b[c->n - (last.to - last.from)] = LOCAL_TEE;
+        last.to = 0;
+        return;
+    }
+    op(LOCAL_GET); u(i);
+}
+static void set(int i)
+{
+    last.from = HERE; last.local = i;
+    op(LOCAL_SET); u(i);
+    last.to = HERE;
+}
+static int test(void)                           /* the i64 on the stack as a condition; 1 if `if` takes it when it is not 0 */
+{
+    if (last.on && last.flag == HERE && last.flag) { c->n--; last.flag = 0; return 1; }
+    op(I64_EQZ);
+    return 0;
+}
 static void gget(int i) { op(GLOBAL_GET); u(i); }
 static void gset(int i) { op(GLOBAL_SET); u(i); }
 static void mem(int o, int align, uint64_t offset) { op(o); u(align); u(offset); }
@@ -412,17 +457,24 @@ static const char *const op_names[] = {
 #define IS_MARKER(o) ((o) >= O_SWITCH)
 
 /* An operand: r1, #5, #f:3ff0000000000000, $11940, sp, L-8, and [..] around a register, an address or a slot */
-typedef struct { uint64_t v; int at; uint16_t n; char kind, mem; } Arg;     /* kind: r # f $ L s, or 0; at, n: its text */
+typedef struct {
+    uint64_t v;                                 /* of f: the bits of the f64 */
+    int at;                                     /* its text, or NONE */
+    uint16_t n;
+    char kind, mem, big;                        /* kind: r # f $ L s, or 0; big: a # of 1 << 63 and above */
+} Arg;
 typedef struct {
     uint8_t op, ty, ty2, nargs;                 /* ty2: the target of cvt */
+    uint8_t vol, al;                            /* volatile; the alignment of a copy */
+    int goal;                                   /* wasmopt: the index of the instruction that a jump reaches */
     int width, line;                            /* width: of `add.32`, or the bytes of `b24` */
     int at, n;                                  /* its text, from text_base on */
     uint64_t addr;
     Arg a[3];
 } Insn;
-static const char *text_base;                   /* the text of the function that is being read */
+static const char *text_base;                   /* the ELF */
 static Str part(int at, int n) { Str r; r.p = text_base + at; r.n = n; return r; }
-static Str arg_text(const Arg *a) { return part(a->at, a->n); }
+static Str arg_text(const Arg *a) { return part(a->at < 0 ? 0 : a->at, a->at < 0 ? 0 : a->n); }
 static Str insn_text(const Insn *x) { return part(x->at, x->n); }
 
 typedef struct { int off, ty; } Param;
@@ -431,7 +483,7 @@ typedef struct {
     uint64_t addr, text_addr;                   /* of .func and of the line after it */
     Str text;                                   /* up to .end */
     Param *params;
-    int nparams, vararg, need;                  /* need: bytes of the frame of the IR, not rounded */
+    int nparams, vararg, frame, need;           /* frame: what .end says; need: bytes of the frame of the IR, not rounded */
     int idx, tidx, result, nw;                  /* result: IR type, T_NONE for nothing; nw: wasm parameters */
     uint8_t *wparams;
     int res_vt;                                 /* wasm type of the result, or 0 */
@@ -503,6 +555,19 @@ static Str type_text(const Insn *x)
     return dot < 0 ? sub(head, head.n, head.n) : sub(head, dot + 1, head.n);
 }
 
+static uint64_t float_bits(Str x)               /* the bits in hexadecimal, 8 digits for a float */
+{
+    uint64_t v = hex(x);
+    if (x.n == 8) {
+        uint32_t b = v;
+        float y;
+        double d;
+        if ((b >> 23 & 0xFF) == 0xFF && b & 0x7FFFFF)           /* NaN: quiet, as the processor converts it */
+            return (uint64_t)(b >> 31) << 63 | (uint64_t)0x7FF8 << 48 | (uint64_t)(b & 0x7FFFFF) << 29;
+        memcpy(&y, &b, 4); d = y; memcpy(&v, &d, 8);
+    }
+    return v;
+}
 static Arg operand(Str x)
 {
     Arg a;
@@ -515,8 +580,8 @@ static Arg operand(Str x)
     switch (a.kind) {
     case 'r': a.v = num(sub(x, 1, x.n)); if (a.v > 1000000) fail("register '%.*s'", x.n, x.p); break;
     case '#':
-        if (starts(x, "#f:")) { a.kind = 'f'; a.at = x.p + 3 - text_base; a.n = x.n - 3 > 65535 ? 65535 : x.n - 3; }
-        else a.v = num(sub(x, 1, x.n));
+        if (starts(x, "#f:")) { a.kind = 'f'; a.v = float_bits(sub(x, 3, x.n)); }
+        else { a.v = num(sub(x, 1, x.n)); a.big = x.n > 1 && x.p[1] != '-' && a.v >> 63; }
         break;
     case '$': a.v = hex(sub(x, 1, x.n)); break;
     case 'L': a.v = num(sub(x, 1, x.n)); break;
@@ -544,7 +609,7 @@ static void parse_insn(Str line, uint64_t addr, int src_line)
 {
     Insn *x = &PUSH(body);
     Str rest = line, head = first_word(&rest), type;
-    int dot;
+    int dot, tags = 0;
     memset(x, 0, sizeof *x);
     x->at = line.p - text_base; x->n = line.n; x->addr = addr; x->line = src_line;
     dot = head.p[0] == '.' ? NONE : find(head, '.');
@@ -571,10 +636,15 @@ static void parse_insn(Str line, uint64_t addr, int src_line)
         int comma = find(rest, ',');
         Str one = strip(sub(rest, 0, comma < 0 ? rest.n : comma));
         rest = sub(rest, comma < 0 ? rest.n : comma + 1, rest.n);
-        if (comma < 0 && is(one, "volatile")) break;
-        if (x->nargs == 3) break;               /* the rest is about alignment */
+        if (comma < 0 && is(one, "volatile")) { x->vol = 1; break; }
+        if (x->nargs == 3) {                    /* the rest is about alignment */
+            int al = one.n > 1 ? num(sub(one, 1, one.n)) : 1;
+            if (tags++ == 1 && x->op == O_COPY) x->al = al < x->al ? al : x->al; else if (tags == 1) x->al = al;
+            continue;
+        }
         x->a[x->nargs++] = operand(one);
     }
+    if (tags < 2) x->al = 1;
     /* what the code below takes for granted */
     {
         static const char need[] = { 0, 2, 2, 2, 2, 3, 0, 3, 3, 1, 2, 2, 0, 1, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
@@ -614,7 +684,7 @@ typedef struct { Str file; int line; } Where;
 
 static struct {
     int64_t stack_size;
-    int copy_stack, yield_loops;
+    int copy_stack, yield_loops, opt;
     ARRAY(Func) funcs;
     int *by_addr;                               /* functions in the order of addresses */
     ARRAY(Cabi) cabi;
@@ -668,26 +738,11 @@ static int restype(int ty) { return VOIDISH(ty) ? 0 : valtype(ty); }
 
 static int max_reg, max_arg;                    /* of the function in body */
 
-static void load_body(const Func *f)
+static void index_calls(void)                   /* the calls in body and their arguments */
 {
-    Str line, head, rest;
-    int pos = 0, at, padded, src_line = 0, i, from = 0, k;
-    text_base = f->text.p;
-    arena_reset();
-    body.n = calls.n = vlas.n = 0;
+    int i, k, from = 0;
+    calls.n = 0;
     max_reg = max_arg = -1;
-    while (next_line(f->text, &pos, &line, &at, &padded)) {
-        line = strip(line);
-        if (!line.n) continue;
-        if (line.p[0] == '.') {
-            rest = line;
-            head = first_word(&rest);
-            if (is(head, ".line")) { src_line = num(rest); continue; }
-            if (is(head, ".vla")) { head = word(&rest); PUSH(vlas) = num(sub(head, 1, head.n)); continue; }
-            if (is(head, ".param") || is(head, ".vararg") || is(head, ".file") || is(head, ".local")) continue;
-        }
-        parse_insn(line, f->text_addr + at, src_line);
-    }
     for (i = 0; i < body.n; i++) {
         Insn *x = body.v + i;
         for (k = 0; k < x->nargs; k++) if (x->a[k].kind == 'r' && (int)x->a[k].v > max_reg) max_reg = x->a[k].v;
@@ -707,6 +762,42 @@ static void load_body(const Func *f)
     }
 }
 
+typedef struct { int off, size; } Local;
+typedef struct { Local *v; int n, cap; } Locals;
+static Locals *locals_to;                       /* where the text puts the variables of the frame, or NULL */
+typedef struct Opt Opt;
+static Opt *opts;                               /* -O1: by function; the instructions between the passes */
+static int load_packed(const Func *f);          /* 0: read the text */
+static void load_body(const Func *f)
+{
+    Str line, head, rest;
+    int pos = 0, at, padded, src_line = 0;
+    arena_reset();
+    body.n = vlas.n = 0;
+    if (opts && load_packed(f)) { index_calls(); return; }
+    while (next_line(f->text, &pos, &line, &at, &padded)) {
+        line = strip(line);
+        if (!line.n) continue;
+        if (line.p[0] == '.') {
+            rest = line;
+            head = first_word(&rest);
+            if (is(head, ".line")) { src_line = num(rest); continue; }
+            if (is(head, ".vla")) { head = word(&rest); PUSH(vlas) = num(sub(head, 1, head.n)); continue; }
+            if (is(head, ".local")) {
+                if (locals_to) {
+                    Local *x = &PUSH((*locals_to));
+                    head = word(&rest);
+                    x->off = num(sub(head, 1, head.n)); x->size = num(strip(rest));
+                }
+                continue;
+            }
+            if (is(head, ".param") || is(head, ".vararg") || is(head, ".file")) continue;
+        }
+        parse_insn(line, f->text_addr + at, src_line);
+    }
+    index_calls();
+}
+
 static int longest;                             /* function, in lines */
 static void finish_func(Func *f, const char *end, int lines)
 {
@@ -717,7 +808,6 @@ static void result_of(Func *f, Str ret)         /* from the types of its ret ins
 {
     const Insn *x;
     body.n = 0;
-    text_base = ret.p;
     parse_insn(ret, 0, 0);
     x = body.v;
     if (x->op != O_RET || !x->ty) return;
@@ -770,6 +860,7 @@ static void scan_text(const Section *sec)
             if (off > f->need) f->need = off;
         } else if (is(head, ".end")) {
             int frame = num(strip(line));
+            f->frame = frame;
             if (frame > f->need) f->need = frame;
             finish_func(f, t.p + at, lines);
             f = NULL;
@@ -916,11 +1007,11 @@ static int find_sig(const Insn *x, const Call *call, int add)
     return i;
 }
 
+static const char *const setjmp_names[] = { "setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp", NULL };
 /* Reads all the functions: what the module needs, and an import for each shape of a call to the host */
 static void collect(void)
 {
-    static const char *const setjmp_names[] = { "setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp", NULL };
-    static const char *const longjmp_names[] = { "longjmp", "_longjmp", "siglongjmp", "__siglongjmp", NULL };
+        static const char *const longjmp_names[] = { "longjmp", "_longjmp", "siglongjmp", "__siglongjmp", NULL };
     static const uint8_t i64s[4] = { I64, I64, I64, I64 };
     int i, j, k, has_malloc, has_free, host_malloc = NONE, host_free = NONE;
     if (longest >= body.cap) {                  /* at once: an array that grows takes more than twice its size */
@@ -1034,11 +1125,19 @@ static int where_id(const Func *f, const Insn *x)
     return i;
 }
 
+/* Sets of small numbers */
+#define HAS(set, r) ((set)[(r) >> 6] >> ((r) & 63) & 1)
+#define ADD(set, r) ((set)[(r) >> 6] |= (uint64_t)1 << ((r) & 63))
+
 /* ---------------------------------------------------------------- one function */
 
 typedef struct { int from, to, n, next[2]; } Blk;               /* next: successors, NONE is the end of the function */
 typedef struct { int off, sentinel, *slots; } VaBlock;          /* slots: argument -> offset */
 typedef struct { int n; uint64_t *v; } Slots;
+/* -O1: what is known of the operands of an instruction, and the registers that it reads for the last time */
+typedef struct { int reg; int64_t lo, hi; } Fact;
+typedef struct { int nfacts, nlast, last[2]; Fact facts[2]; } Note;
+static Note *notes;                             /* by instruction */
 
 static struct {
     const Func *f;
@@ -1049,6 +1148,11 @@ static struct {
     int vla_hs, vla_vp, vla_tmp, vla_rec, vla_level, vla_found, vla_cur, vla_marker, vla_mark_token;
     int alloc_head, alloc_cur, cs_fp, cs_resumed;
     int cs_active, loops_yield, track_vla;
+    int opt, first_float;                       /* -O1: rewritten by wasmopt; registers from first_float on hold only floats */
+    const int *param_reg;                       /* parameter -> its register, or NONE */
+    const Note *note;                           /* of the instruction that is being written, or NULL */
+    int need, cs_sp, budget;                    /* budget: the local with the loop budget while it is kept there */
+    int cs_exit, *case_of;                      /* depth of the block that spills a suspended frame; block -> its case in the dispatcher */
     int total, insn_index, nblocks, *block_of;
     Blk *blocks;
     VaBlock *va;                                /* by call */
@@ -1064,18 +1168,19 @@ static int cached(int *slot, int vt) { if (!*slot) *slot = new_local(vt) + 1; re
 
 /* One i64 local per IR register, for both integers and floats: a float is kept as its f64 bits.  The registers of the
    IR have no type, and `mov.u64 r4, r1` may move a float: a shared local makes that work. */
+static int holds_float(const Arg *a) { return g.opt && (int)a->v >= g.first_float; }
 static int ilocal(const Arg *a)
 {
     if (a->kind != 'r') fail("%.*s: '%.*s' is not a register", g.f->name.n, g.f->name.p, arg_text(a).n, arg_text(a).p);
-    return cached(g.regs + a->v, I64);
+    return cached(g.regs + a->v, holds_float(a) ? F64 : I64);
 }
 static int arg_i(int k)
 {
     if (k > max_arg) fail("%.*s: a call without arg #%d", g.f->name.n, g.f->name.p, k);
     return cached(g.args + k, I64);
 }
-static void get_f(const Arg *a) { get(ilocal(a)); op(F64_REINTERPRET_I64); }
-static void set_f(const Arg *a) { op(I64_REINTERPRET_F64); set(ilocal(a)); }
+static void get_f(const Arg *a) { get(ilocal(a)); if (!holds_float(a)) op(F64_REINTERPRET_I64); }
+static void set_f(const Arg *a) { if (!holds_float(a)) op(I64_REINTERPRET_F64); set(ilocal(a)); }
 
 /* ---- block structure */
 static int index_of(uint64_t addr)              /* the instruction at addr or the first one after */
@@ -1094,6 +1199,7 @@ static int jump_index(const Insn *x)
     if (at >= body.n) fail("%.*s: jump to 0x%llx outside the function", g.f->name.n, g.f->name.p, (unsigned long long)t);
     return at;
 }
+static int target_of(const Insn *x) { return g.opt ? x->goal : jump_index(x); }
 static void build_blocks(void)
 {
     char *leader = ANEW(char, body.n + 1);
@@ -1102,7 +1208,7 @@ static void build_blocks(void)
     if (body.n) leader[0] = 1;
     for (i = 0; i < body.n; i++) {
         const Insn *x = body.v + i;
-        if (IS_JUMP(x->op)) leader[jump_index(x)] = leader[i + 1] = 1;
+        if (IS_JUMP(x->op)) leader[target_of(x)] = leader[i + 1] = 1;
         else if (x->op == O_RET || x->op == O_NORETURN) leader[i + 1] = 1;
         else if (x->op == O_SWITCH || x->op == O_SWDISP || x->op == O_ENDSWITCH) leader[i] = 1;
         if (m.copy_stack && x->op == O_CALL) leader[i] = 1;     /* a copyable-stack resume re-executes the call */
@@ -1120,7 +1226,7 @@ static void build_blocks(void)
         Blk *b = g.blocks + k;
         const Insn *last = body.v + b->to - 1;
         if (last->op == O_RET || last->op == O_NORETURN) continue;
-        if (IS_JUMP(last->op)) b->next[b->n++] = g.block_of[jump_index(last)];
+        if (IS_JUMP(last->op)) b->next[b->n++] = g.block_of[target_of(last)];
         if (last->op != O_JMP) b->next[b->n++] = k + 1 < g.nblocks ? k + 1 : NONE;
     }
 }
@@ -1207,7 +1313,7 @@ static void check_vla_jumps(void)
    zeroed by the caller: scanf has no other way to know how many arguments were passed. */
 static void layout_frame(void)
 {
-    int i, k, off = (g.f->need + 15) & ~15;
+    int i, k, off = (g.need + 15) & ~15;
     g.va = ANEW(VaBlock, calls.n);
     for (i = 0; i < calls.n; i++) {
         const Call *call = calls.v + i;
@@ -1252,9 +1358,20 @@ static int64_t norm_const(uint64_t v, int ty)
 }
 static void round_f32(void) { op(F32_DEMOTE_F64); op(F64_PROMOTE_F32); }
 
+static int fits(const Arg *a, int ty)           /* the optimizer has proved that the operand already is a value of type ty */
+{
+    int i, bits = BITS(ty);
+    if (!g.note || !IS_INT(ty) || bits == 64) return 0;
+    for (i = g.note->nfacts - 1; i >= 0; i--) {
+        const Fact *x = g.note->facts + i;
+        if (x->reg != (int)a->v) continue;
+        return SIGNED(ty) ? x->lo >= -((int64_t)1 << (bits - 1)) && x->hi < (int64_t)1 << (bits - 1) : x->lo >= 0 && x->hi < (int64_t)1 << bits;
+    }
+    return 0;
+}
 static void push_int(const Arg *a, int norm)    /* norm: a type, or T_NONE for the value as it is */
 {
-    if (a->kind == 'r') { get(ilocal(a)); norm_int(norm); }
+    if (a->kind == 'r') { get(ilocal(a)); if (!fits(a, norm)) norm_int(norm); }
     else if (a->kind == '#') i64c(norm_const(a->v, norm));
     else if (a->kind == '$') i64c((int64_t)a->v);
     else fail("%.*s: bad integer operand '%.*s'", g.f->name.n, g.f->name.p, arg_text(a).n, arg_text(a).p);
@@ -1262,47 +1379,49 @@ static void push_int(const Arg *a, int norm)    /* norm: a type, or T_NONE for t
 static void push_float(const Arg *a)
 {
     if (a->kind == 'r') get_f(a);
-    else if (a->kind == 'f') {                  /* the bits in hexadecimal, 8 digits for a float */
-        uint64_t v = hex(arg_text(a));
-        if (a->n == 8) {
-            uint32_t b = v;
-            float x;
-            double d;
-            if ((b >> 23 & 0xFF) == 0xFF && b & 0x7FFFFF)       /* NaN: quiet, as the processor converts it */
-                v = (uint64_t)(b >> 31) << 63 | (uint64_t)0x7FF8 << 48 | (uint64_t)(b & 0x7FFFFF) << 29;
-            else { memcpy(&x, &b, 4); d = x; memcpy(&v, &d, 8); }
-        }
-        f64bits(v);
-    } else if (a->kind == '#') f64c(arg_text(a).p[0] == '#' && arg_text(a).p[1] == '-' ? -(double)-a->v + 0.0 : (double)a->v);
+    else if (a->kind == 'f') f64bits(a->v);
+    else if (a->kind == '#') f64c(a->big ? (double)a->v : (double)(int64_t)a->v);
     else fail("%.*s: bad float operand '%.*s'", g.f->name.n, g.f->name.p, arg_text(a).n, arg_text(a).p);
 }
 static void push_typed(int ty, const Arg *a) { push_float(a); if (ty == T_F32) op(F32_DEMOTE_F64); }
 static void push_frame_ptr(int64_t off) { get(g.fb); i64c(off); op(I64_ADD); }
 static void push_frame_addr(int64_t off) { push_frame_ptr(off); op(I32_WRAP_I64); }
-static void push_addr(const Arg *a)
+static uint64_t push_addr(const Arg *a)         /* an i32 address; -> the offset to add to it in the instruction */
 {
-    if (a->kind == 'L') push_frame_addr((int64_t)a->v);
-    else if (a->kind == '$' || a->kind == '#') i32c((int64_t)a->v);
-    else if (a->kind == 'r') { get(ilocal(a)); op(I32_WRAP_I64); }
-    else fail("%.*s: bad memory operand '%.*s'", g.f->name.n, g.f->name.p, arg_text(a).n, arg_text(a).p);
+    if (a->kind == 'L') {
+        if (g.opt && g.total + (int64_t)a->v >= 0) { get(g.sp0); op(I32_WRAP_I64); return g.total + a->v; }
+        push_frame_addr((int64_t)a->v);
+    } else if (a->kind == '$' || a->kind == '#') i32c((int64_t)a->v);
+    else if (a->kind == 'r') {
+        uint32_t off = 0;
+        get(ilocal(a));
+        if (last.plus_to == HERE && last.plus_to) {     /* p + n of an object below 4 GB: the sum cannot wrap */
+            off = last.plus;
+            c->n -= last.plus_to - last.plus_from;
+            last.plus_to = 0;
+        }
+        op(I32_WRAP_I64);
+        return off;
+    } else fail("%.*s: bad memory operand '%.*s'", g.f->name.n, g.f->name.p, arg_text(a).n, arg_text(a).p);
+    return 0;
 }
 static void push_arg_local(int ty, int k) { get(arg_i(k)); if (IS_FLOAT(ty)) op(F64_REINTERPRET_I64); }
-static void load(int ty)
+static void load(int ty, uint64_t off)
 {
     static const int loads[] = { I64_LOAD8_S, I64_LOAD8_U, I64_LOAD16_S, I64_LOAD16_U, I64_LOAD32_S, I64_LOAD32_U, I64_LOAD, I64_LOAD };
-    if (ty == T_F32) { mem(F32_LOAD, 2, 0); op(F64_PROMOTE_F32); }
-    else if (ty == T_F64) mem(F64_LOAD, 3, 0);
-    else mem(loads[ty - T_I8], (ty - T_I8) / 2, 0);
+    if (ty == T_F32) { mem(F32_LOAD, 2, off); op(F64_PROMOTE_F32); }
+    else if (ty == T_F64) mem(F64_LOAD, 3, off);
+    else mem(loads[ty - T_I8], (ty - T_I8) / 2, off);
 }
-static void store(int ty)
+static void store(int ty, uint64_t off)
 {
     static const int stores[] = { I64_STORE8, I64_STORE16, I64_STORE32, I64_STORE };
-    if (ty == T_F32) { op(F32_DEMOTE_F64); mem(F32_STORE, 2, 0); }
-    else if (ty == T_F64) mem(F64_STORE, 3, 0);
-    else mem(stores[(ty - T_I8) / 2], (ty - T_I8) / 2, 0);
+    if (ty == T_F32) { op(F32_DEMOTE_F64); mem(F32_STORE, 2, off); }
+    else if (ty == T_F64) mem(F64_STORE, 3, off);
+    else mem(stores[(ty - T_I8) / 2], (ty - T_I8) / 2, off);
 }
 
-static const Arg zero = { 0, 0, 0, '#', 0 };
+static const Arg zero = { 0, 0, 0, '#', 0, 0 };
 /* The allocator and its helpers are the fallback itself: their frames must never be moved to the heap, or a nearly full
    stack makes malloc_impl call malloc for its own frame forever. */
 static const char *const alloc_internal[] = {
@@ -1327,22 +1446,30 @@ static void prologue(void)
         } else {
             get(g.sp0); gset(G_SP);
         }
-        for (int off = 0; off < g.total; off += 8) {
+        for (int off = 0; off < g.total && !g.opt; off += 8) {
             get(g.sp0); op(I32_WRAP_I64); i64c(0); mem(I64_STORE, 3, off);
         }
     } else if (g.total > 0) {
         get(g.fb); i64c(g.total); op(I64_SUB); set(g.sp0); get(g.sp0); gget(G_SL);
         op(I64_LT_S); op2(IF, VOID); op2(UNREACHABLE, END); get(g.sp0); gset(G_SP);
-        for (int off = 0; off < g.total; off += 8) {
+        for (int off = 0; off < g.total && !g.opt; off += 8) {
             get(g.sp0); op(I32_WRAP_I64); i64c(0); mem(I64_STORE, 3, off);
         }
     }
     for (int k = 0; k < g.f->nparams; k++) {
         int ty = g.f->params[k].ty;
+        if (g.opt && g.param_reg[k] >= 0) {
+            Arg to = zero;
+            to.kind = 'r'; to.v = g.param_reg[k];
+            get(k);
+            if (ty == T_F32) round_f32();
+            if (IS_FLOAT(ty)) set_f(&to); else { norm_int(ty); set(ilocal(&to)); }
+            continue;
+        }
         push_frame_addr(g.f->params[k].off);
         get(k);
         norm_int(ty);
-        store(ty);
+        store(ty, 0);
     }
     if (g.sj_act >= 0) {
         /* register this setjmp activation so a longjmp can be told apart from a longjmp to a dead frame */
@@ -1441,14 +1568,24 @@ static void cs_preallocate_locals(void)
     cached(g.tmp, I64);
     cached(g.tmp + 1, I64);
     cached(&g.tmp_float, F64);
+    for (k = 0; g.opt && k < g.f->nparams; k++) {
+        Arg a = zero;
+        a.kind = 'r'; a.v = g.param_reg[k];
+        if (g.param_reg[k] >= 0) ilocal(&a);
+    }
 }
 /* The wasm locals in the shadow frame, in a stable order: all but the two that find the frame */
 #define CS_LOCALS(i, off) (i = 0, off = 16; i < g.nlocals; i++) if (i != g.cs_fp && i != g.cs_resumed)
 
-static void emit_cs_store_locals(void)
+static void emit_cs_store_locals(void)          /* spills the frame: __sp and every wasm local */
 {
     int i, off;
-    get(g.cs_fp); op(I32_WRAP_I64); gget(G_SP); mem(I64_STORE, 3, 8);
+    if (g.cs_sp >= 0) {                         /* -O1: the id is needed by a spilled frame only */
+        get(g.cs_fp); op(I32_WRAP_I64); i64c(g.f->idx); mem(I64_STORE, 3, 0);
+    }
+    get(g.cs_fp); op(I32_WRAP_I64);
+    if (g.cs_sp >= 0) get(g.cs_sp); else gget(G_SP);    /* after a suspended call __sp is the callee's */
+    mem(I64_STORE, 3, 8);
     for CS_LOCALS(i, off) {
         get(g.cs_fp); op(I32_WRAP_I64); get(i);
         if (local_type(i) == F64) op(I64_REINTERPRET_F64);
@@ -1480,8 +1617,10 @@ static void emit_cs_entry(void)
     /* normal entry: build the C frame, then reserve a shadow frame */
     get(g.cs_resumed); op(I32_EQZ); op2(IF, VOID);
     prologue();
-    gget(G_CS_TOP); set(g.cs_fp); get(g.cs_fp); op(I32_WRAP_I64); i64c(fid);
-    mem(I64_STORE, 3, 0); gget(G_CS_TOP); i64c(fsize); op(I64_ADD); gset(G_CS_TOP); op(END);
+    if (g.cs_sp >= 0) { gget(G_SP); set(g.cs_sp); }
+    gget(G_CS_TOP); set(g.cs_fp);
+    if (g.cs_sp < 0) { get(g.cs_fp); op(I32_WRAP_I64); i64c(fid); mem(I64_STORE, 3, 0); }
+    gget(G_CS_TOP); i64c(fsize); op(I64_ADD); gset(G_CS_TOP); op(END);
 }
 
 static void emit_cs_save(int block_idx)
@@ -1493,11 +1632,17 @@ static void emit_cs_save(int block_idx)
     emit_cs_store_locals();
 }
 
-static void emit_cs_after_call(void)
+static int case_of(int block) { return g.case_of ? g.case_of[block] : block; }
+static void emit_cs_after_call(int block)
 {
     /* If the call suspended, return a default value; the frame was already spilled by emit_cs_save before the call. */
     gget(G_CS_SUSP); op(I64_EQZ); op(I32_EQZ); op2(IF, VOID);
-    emit_default_value();
+    if (g.cs_sp >= 0) {
+        /* -O1 keeps more values in wasm locals, so the frame is spilled only when the call did suspend; the call's result
+           is in a register of its own (split_results), every other local is as before the call */
+        i32c(case_of(block)); set(g.pc);
+        op(BR); u(g.cs_exit + 1);               /* to the one place that spills the frame */
+    } else emit_default_value();
     op(END);
 }
 
@@ -1506,12 +1651,17 @@ static void emit_loop_yield(int target_block)
     /* --yield-loops N: decrement the global loop budget on a backward branch and, when it reaches zero, save this
        frame (pc = loop target) and ask the host to yield. The host suspends the process, the scheduler returns to
        the event loop and resumes it at the loop header. The code after the call is the normal (not suspended) path. */
-    
-    gget(G_LOOP_BUDGET); i64c(1); op(I64_SUB); gset(G_LOOP_BUDGET); gget(G_LOOP_BUDGET);
-    op(I64_EQZ); op2(IF, VOID); i64c(m.yield_loops); gset(G_LOOP_BUDGET); i32c(target_block); set(g.pc);
-    emit_cs_store_locals();
+    if (g.budget >= 0) {                        /* a loop without calls counts in a wasm local */
+        get(g.budget); i64c(1); op(I64_SUB); op(LOCAL_TEE); u(g.budget);
+    } else {
+        gget(G_LOOP_BUDGET); i64c(1); op(I64_SUB); gset(G_LOOP_BUDGET); gget(G_LOOP_BUDGET);
+    }
+    op(I64_EQZ); op2(IF, VOID); i64c(m.yield_loops);
+    if (g.budget >= 0) { op(LOCAL_TEE); u(g.budget); }
+    gset(G_LOOP_BUDGET); i32c(case_of(target_block)); set(g.pc);
+    if (g.cs_sp < 0) emit_cs_store_locals();
     op(CALL); u(m.yield_loop_idx); gget(G_CS_SUSP); op(I64_EQZ); op(I32_EQZ); op2(IF, VOID);
-    emit_default_value();
+    if (g.cs_sp < 0) emit_default_value(); else { op(BR); u(g.cs_exit + 2); }
     op(END); op(END);
 }
 
@@ -1557,20 +1707,34 @@ static void emit_jump(int target, int from)     /* sets pc; the loop back edges 
     if (g.loops_yield && target <= from) emit_loop_yield(target);
     i32c(target); set(g.pc);
 }
-static void emit_block(int i)
+static void dies(int j)                         /* the locals that instruction j reads for the last time */
+{
+    int k;
+    last.ndying = 0;
+    /* a suspended call runs again from its locals: they must have been written */
+    if (body.v[j].op == O_CALL && g.cs_active) return;
+    for (k = 0; k < notes[j].nlast; k++) last.dying[last.ndying++] = g.regs[notes[j].last[k]] - 1;
+}
+static void emit_body(int i)                    /* the instructions of block i without its jump */
 {
     const Blk *b = g.blocks + i;
-    const Insn *last = body.v + b->to - 1;
     int j;
     for (j = b->from; j < b->to; j++) {
         const Insn *x = body.v + j;
         g.insn_index = j;
-        if (g.cs_active && x->op == O_CALL) emit_cs_save(i);
+        if (g.cs_active && x->op == O_CALL && g.cs_sp < 0) emit_cs_save(i);
+        if (g.opt) { g.note = notes + j; dies(j); }
         emit_insn(x);
         if (x->op != O_CALL) continue;
-        if (g.cs_active) emit_cs_after_call();
+        if (g.cs_active) emit_cs_after_call(i);
         if (m.has_sj) emit_lj_check(i);         /* a longjmp may have been delivered by this call */
     }
+}
+static void emit_block(int i)
+{
+    const Blk *b = g.blocks + i;
+    const Insn *last = body.v + b->to - 1;
+    emit_body(i);
     if (last->op == O_JMP) {
         emit_jump(b->next[0], i); op(BR); u(i);
     } else if (last->op == O_BNZ || last->op == O_BZ) {
@@ -1581,6 +1745,265 @@ static void emit_block(int i)
         if (last->op == O_BZ) emit_fall(b->next[1], i + 1); else emit_jump(b->next[0], i);
         op(END); op(BR); u(i);
     } else if (last->op != O_RET && last->op != O_NORETURN) emit_fall(b->next[0], i);
+}
+
+/* ---- structured control flow (-O1)
+
+   Blocks as wasm block/loop/if instead of cases of the dispatcher.  Without suspension points the whole function is one
+   tree (Ramsey, "Beyond Relooper": a block with several forward entries closes a wasm `block`, a loop header opens a
+   `loop`).  A copyable stack enters a function in the middle, so there the dispatcher stays and only a natural loop
+   becomes a tree, in the case of its header; a block inside the loop that can be resumed has a plain case of its own, and
+   control gets back into the tree at the next header it meets. */
+enum { EVERY = -2 };                            /* a region is the header of a loop, EVERY or NONE */
+enum { A_TREE, A_JUMP, A_ELSE, A_CLOSE, A_TURN };
+enum { C_IF, C_LOOP, C_AFTER, C_CASE, C_DISPATCH, C_SPILL };
+typedef struct { int what, region, b, t; } Act;
+typedef struct { int kind, b; } Ctx;
+static struct {
+    int norder, *order, *num, *idom;            /* reverse postorder; block -> its place there, NONE when nothing reaches it */
+    int *npred, **pred, *nkids, **kids;         /* kids: in the dominator tree, in the order of num */
+    uint64_t **loop;                            /* header -> its blocks, only for loops that are entered through the header alone
+                                                   and hold no other kind of cycle */
+    char *quiet;                                /* headers of the loops that call nothing: they count their turns in a local */
+    int clean;                                  /* no other cycles at all */
+    int turn, counter;                          /* the loop that counts now, or NONE; its local */
+    ARRAY(Act) todo;                            /* what is still to be written, the next one last */
+    ARRAY(Ctx) ctx;                             /* the wasm blocks that are open */
+} fl;
+
+static int dominates(int a, int b) { while (fl.num[b] > fl.num[a]) b = fl.idom[b]; return a == b; }
+static void flow(void)
+{
+    int n = g.nblocks, i, j, k, b, changed = 1, npreds = 0, *stack = ANEW(int, n + 1), *at = ANEW(int, n), *room;
+    ARRAY(int) bad = { 0 }, work = { 0 };       /* bad: pairs of blocks */
+    fl.order = ANEW(int, n); fl.num = ANEW(int, n); fl.idom = ANEW(int, n);
+    fl.npred = ANEW(int, n); fl.pred = ANEW(int *, n); fl.nkids = ANEW(int, n); fl.kids = ANEW(int *, n);
+    fl.loop = ANEW(uint64_t *, n);
+    for (b = 0; b < n; b++) fl.num[b] = fl.idom[b] = NONE;
+    fl.norder = n; k = 0;
+    stack[k++] = 0; fl.num[0] = 0;
+    while (k) {
+        const Blk *x = g.blocks + (b = stack[k - 1]);
+        while (at[b] < x->n && (x->next[at[b]] < 0 || fl.num[x->next[at[b]]] >= 0)) at[b]++;
+        if (at[b] < x->n) { int t = x->next[at[b]++]; fl.num[t] = 0; stack[k++] = t; }
+        else { fl.order[--fl.norder] = b; k--; }
+    }
+    fl.order += fl.norder; fl.norder = n - fl.norder;
+#define SUCCESSORS(i, b, j, t) \
+    for (i = 0; i < fl.norder; i++) for (b = fl.order[i], j = 0; j < g.blocks[b].n; j++) if ((t = g.blocks[b].next[j]) >= 0)
+    int t;
+    for (i = 0; i < fl.norder; i++) fl.num[fl.order[i]] = i;
+    SUCCESSORS(i, b, j, t) { fl.npred[t]++; npreds++; }
+    room = ANEW(int, npreds + fl.norder);
+    for (i = 0; i < fl.norder; i++) { b = fl.order[i]; fl.pred[b] = room; room += fl.npred[b]; fl.npred[b] = 0; }
+    SUCCESSORS(i, b, j, t) fl.pred[t][fl.npred[t]++] = b;
+    fl.idom[0] = 0;
+    while (changed) {
+        changed = 0;
+        for (i = 1; i < fl.norder; i++) {
+            int was = NONE;
+            b = fl.order[i];
+            for (j = 0; j < fl.npred[b]; j++) {
+                int p = fl.pred[b][j];
+                if (fl.idom[p] < 0) continue;
+                if (was < 0) { was = p; continue; }
+                while (was != p) {
+                    while (fl.num[was] > fl.num[p]) was = fl.idom[was];
+                    while (fl.num[p] > fl.num[was]) p = fl.idom[p];
+                }
+            }
+            if (fl.idom[b] != was) { fl.idom[b] = was; changed = 1; }
+        }
+    }
+    for (i = 1; i < fl.norder; i++) fl.nkids[fl.idom[fl.order[i]]]++;
+    for (i = 0; i < fl.norder; i++) { b = fl.order[i]; fl.kids[b] = room; room += fl.nkids[b]; fl.nkids[b] = 0; }
+    for (i = 1; i < fl.norder; i++) { b = fl.order[i]; k = fl.idom[b]; fl.kids[k][fl.nkids[k]++] = b; }
+    SUCCESSORS(i, b, j, t) {
+        if (fl.num[t] > fl.num[b]) continue;
+        if (!dominates(t, b)) { PUSH(bad) = b; PUSH(bad) = t; continue; }
+        if (!fl.loop[t]) { fl.loop[t] = ANEW(uint64_t, n / 64 + 1); ADD(fl.loop[t], t); }
+        PUSH(work) = b;
+        while (work.n) {
+            int x = work.v[--work.n];
+            if (HAS(fl.loop[t], x)) continue;
+            ADD(fl.loop[t], x);
+            for (k = 0; k < fl.npred[x]; k++) PUSH(work) = fl.pred[x][k];
+        }
+    }
+    fl.clean = !bad.n;
+    for (i = 0; i < bad.n; i += 2)
+        for (b = 0; b < n; b++) if (fl.loop[b] && HAS(fl.loop[b], bad.v[i]) && HAS(fl.loop[b], bad.v[i + 1])) fl.loop[b] = NULL;
+    free(bad.v);
+    free(work.v);
+}
+
+static int in_region(int region, int b) { return region == EVERY ? fl.num[b] >= 0 : region >= 0 && HAS(fl.loop[region], b); }
+static int merges(int region, int b)            /* several ways forward lead to b */
+{
+    int i, n = 0;
+    for (i = 0; i < fl.npred[b] && n < 2; i++) n += in_region(region, fl.pred[b][i]) && fl.num[fl.pred[b][i]] < fl.num[b];
+    return n > 1;
+}
+static void act(int what, int region, int b, int t)
+{
+    Act *x = &PUSH(fl.todo);
+    x->what = what; x->region = region; x->b = b; x->t = t;
+}
+static void open(int kind, int b) { Ctx *x = &PUSH(fl.ctx); x->kind = kind; x->b = b; }
+static void branch(int kind, int b)             /* to the innermost block of this kind */
+{
+    int i = fl.ctx.n - 1;
+    while (fl.ctx.v[i].kind != kind || fl.ctx.v[i].b != b) i--;
+    op(BR); u(fl.ctx.n - 1 - i);
+}
+static void count_turns(int loop) { fl.turn = loop; g.budget = loop >= 0 ? fl.counter : NONE; }
+
+static void structured_jump(int region, int b, int t)           /* from block b to block t */
+{
+    int back;
+    if (t < 0) { emit_return_default(); return; }
+    back = fl.num[t] <= fl.num[b];
+    if (fl.turn >= 0 && !HAS(fl.loop[fl.turn], t)) {            /* leaving the loop: hand the count back */
+        act(A_TURN, 0, fl.turn, 0);
+        count_turns(NONE);
+        get(fl.counter); gset(G_LOOP_BUDGET);
+    }
+    if (g.loops_yield && (back || t <= b)) { g.cs_exit = fl.ctx.n - 1; emit_loop_yield(t); }
+    if (region == NONE || !in_region(region, t)) { i32c(case_of(t)); set(g.pc); branch(C_DISPATCH, 0); }
+    else if (back) branch(C_LOOP, t);
+    else if (merges(region, t)) branch(C_AFTER, t);
+    else act(A_TREE, region, t, 0);
+}
+static void straight(int region, int b)         /* one block and its jump */
+{
+    const Blk *x = g.blocks + b;
+    const Insn *end = body.v + x->to - 1;
+    g.cs_exit = fl.ctx.n - 1;
+    emit_body(b);
+    if (end->op == O_BZ || end->op == O_BNZ) {
+        int yes = x->next[end->op == O_BZ], no = x->next[end->op == O_BNZ];
+        g.note = NULL;
+        dies(x->to - 1);
+        push_int(end->a, T_NONE);
+        if (test()) { int t = yes; yes = no; no = t; }
+        op2(IF, VOID);
+        open(C_IF, 0);
+        act(A_CLOSE, 0, 0, 0);
+        act(A_JUMP, region, b, yes);
+        act(A_ELSE, 0, 0, 0);
+        act(A_JUMP, region, b, no);
+    } else if (end->op != O_RET && end->op != O_NORETURN) structured_jump(region, b, x->next[0]);
+}
+static void tree(int region, int b)
+{
+    int i, loop = 0, turn = fl.turn;
+    for (i = 0; i < fl.npred[b] && !loop; i++) loop = fl.num[fl.pred[b][i]] >= fl.num[b] && in_region(region, fl.pred[b][i]);
+    act(A_TURN, 0, turn, 0);
+    if (turn >= 0 && !HAS(fl.loop[turn], b)) count_turns(NONE);  /* code after the loop, inside its `loop` */
+    if (fl.turn < 0 && loop && fl.quiet[b]) { gget(G_LOOP_BUDGET); set(fl.counter); count_turns(b); }
+    if (loop) { act(A_CLOSE, 0, 0, 0); op2(LOOP, VOID); open(C_LOOP, b); }
+    for (i = fl.nkids[b] - 1; i >= 0; i--) {
+        int k = fl.kids[b][i];
+        if (!in_region(region, k) || !merges(region, k)) continue;
+        act(A_TREE, region, k, 0);
+        act(A_CLOSE, 0, 0, 0);
+        op2(BLOCK, VOID); open(C_AFTER, k);
+    }
+    straight(region, b);
+}
+static void run(void)                           /* everything that is to be done, without recursion */
+{
+    while (fl.todo.n) {
+        Act x = fl.todo.v[--fl.todo.n];
+        switch (x.what) {
+        case A_TREE: tree(x.region, x.b); break;
+        case A_JUMP: structured_jump(x.region, x.b, x.t); break;
+        case A_ELSE: op(ELSE); break;
+        case A_CLOSE: op(END); fl.ctx.n--; break;
+        case A_TURN: count_turns(x.b); break;
+        }
+    }
+}
+
+static void emit_structured(void)
+{
+    int n = g.nblocks, i, j, b, t, k, ncases = 0, nresume = 0, any_quiet = 0, *cases;
+    char *has_call = ANEW(char, n), *seen = ANEW(char, n);
+    ARRAY(int) work = { 0 };
+    flow();
+    fl.quiet = ANEW(char, n);
+    for (i = 0; i < fl.norder; i++)
+        for (b = fl.order[i], j = g.blocks[b].from; j < g.blocks[b].to; j++) has_call[b] |= body.v[j].op == O_CALL;
+    if (g.cs_active) {                          /* where the function is entered again */
+        seen[0] = 1;
+        for (i = 0; i < fl.norder; i++) {
+            b = fl.order[i];
+            if (has_call[b]) { nresume++; if (!seen[b]) { seen[b] = 1; PUSH(work) = b; } }
+        }
+        if (g.loops_yield) SUCCESSORS(i, b, j, t) {
+            if (t > b && fl.num[t] > fl.num[b]) continue;
+            nresume++;
+            if (!seen[t]) { seen[t] = 1; PUSH(work) = t; }
+        }
+    }
+    if (!fl.clean || nresume) {
+        seen[0] = 1;
+        PUSH(work) = 0;
+        while (work.n) {
+            b = work.v[--work.n];
+            for (i = 0; i < n; i++) {
+                if (fl.loop[b] ? !HAS(fl.loop[b], i) : i != b) continue;
+                for (j = 0; j < g.blocks[i].n; j++) {
+                    t = g.blocks[i].next[j];
+                    if (t >= 0 && !seen[t] && !(fl.loop[b] && HAS(fl.loop[b], t))) { seen[t] = 1; PUSH(work) = t; }
+                }
+            }
+        }
+        g.case_of = ANEW(int, n);
+    }
+    free(work.v);
+    cases = ANEW(int, n);
+    for (b = 0; b < n && g.case_of; b++) if (seen[b]) { g.case_of[b] = ncases; cases[ncases++] = b; }
+    for (b = 0; b < n && g.loops_yield; b++) {
+        if (!fl.loop[b]) continue;
+        for (i = 0; i < n && !(HAS(fl.loop[b], i) && has_call[i]); i++) {}
+        any_quiet |= fl.quiet[b] = i == n;
+    }
+    if (any_quiet) fl.counter = new_local(I64);
+    fl.ctx.n = fl.todo.n = 0;
+    count_turns(NONE);
+    if (!g.case_of) { act(A_TREE, EVERY, 0, 0); run(); }
+    else {
+        int outer = 0;
+        if (g.cs_active) {
+            op2(BLOCK, VOID); open(C_SPILL, 0);
+            if (fl.clean) {                     /* a call that is not being resumed runs through the tree */
+                get(g.cs_resumed); op(I32_EQZ); op2(IF, VOID); open(C_IF, 0);
+                act(A_CLOSE, 0, 0, 0);
+                act(A_TREE, EVERY, 0, 0);
+                run();
+            }
+            outer = 1;
+        }
+        op2(LOOP, VOID); open(C_DISPATCH, 0);
+        for (k = 0; k < ncases; k++) { op2(BLOCK, VOID); open(C_CASE, 0); }
+        get(g.pc); op(BR_TABLE); u(ncases);
+        for (k = 0; k < ncases; k++) u(ncases - 1 - k);
+        u(0);
+        for (k = ncases - 1; k >= 0; k--) {
+            op(END);
+            fl.ctx.n = outer + 1 + k;
+            if (fl.loop[cases[k]]) tree(cases[k], cases[k]); else straight(NONE, cases[k]);
+            run();
+        }
+        op(END);
+        if (g.cs_active) {
+            op2(UNREACHABLE, END);
+            emit_cs_store_locals();
+            emit_default_value();
+        }
+    }
+    if (g.f->res_vt) op(UNREACHABLE);           /* every path has returned; for the validator */
 }
 
 /* ---- setjmp validation (ISO C 7.13.1.1) */
@@ -1603,8 +2026,6 @@ static int src_regs(const Insn *x, int *r)      /* the registers that x reads */
     for (; i < end; i++) if (x->a[i].kind == 'r') r[n++] = x->a[i].v;
     return n;
 }
-#define HAS(set, r) ((set)[(r) >> 6] >> ((r) & 63) & 1)
-#define ADD(set, r) ((set)[(r) >> 6] |= (uint64_t)1 << ((r) & 63))
 #define DROP_REG(set, r) ((set)[(r) >> 6] &= ~((uint64_t)1 << ((r) & 63)))
 static int empty(const uint64_t *set, int w) { while (w--) if (set[w]) return 0; return 1; }
 
@@ -2051,6 +2472,7 @@ static void emit_insn(const Insn *x)
     static const int i64_cmp[] = { I64_EQ, I64_NE, I64_LT_S, I64_LE_S, I64_GT_S, I64_GE_S, I64_LT_U, I64_LE_U, I64_GT_U, I64_GE_U };
     const Arg *a = x->a;
     int ty = x->ty, o = x->op, t, k;
+    uint64_t off;
     if (IS_FLOAT(ty) && (o == O_ADD || o == O_SUB || o == O_MUL || o == O_DIV)) {
         k = o == O_DIV ? 3 : o - O_ADD;
         push_typed(ty, a + 1);
@@ -2063,7 +2485,7 @@ static void emit_insn(const Insn *x)
         push_typed(ty, a + 1);
         push_typed(ty, a + 2);
         op(ty == T_F32 ? f32_cmp[o - O_EQ] : f64_cmp[o - O_EQ]);
-        op(I64_EXTEND_I32_U); set(ilocal(a));
+        op(I64_EXTEND_I32_U); last.flag = HERE; set(ilocal(a));
         return;
     }
     if (o >= O_ADD && o <= O_UGE && IS_FLOAT(ty)) o = O_UNKNOWN;
@@ -2076,13 +2498,13 @@ static void emit_insn(const Insn *x)
         else { push_int(a + 1, a[1].kind == '#' ? ty : T_NONE); set(ilocal(a)); }
         return;
     case O_LD:
-        push_addr(a + 1);
+        off = push_addr(a + 1);
         if (a[0].kind == 's') {
             mem(I64_LOAD, 3, 0); set(g.vla_tmp);
             if (g.insn_index && body.v[g.insn_index - 1].op == O_GOTO) emit_vla_goto(); else emit_vla_back();
             return;
         }
-        load(ty);
+        load(ty, off);
         if (IS_FLOAT(ty)) set_f(a); else set(ilocal(a));
         return;
     case O_ST:
@@ -2093,9 +2515,10 @@ static void emit_insn(const Insn *x)
             get(t ? g.vla_vp : g.vla_tmp); mem(I64_STORE, 3, 0);
             return;
         }
-        push_addr(a);
-        if (IS_FLOAT(ty)) push_float(a + 1); else { push_int(a + 1, T_NONE); norm_int(ty); }
-        store(ty);
+        off = push_addr(a);
+        if (IS_FLOAT(ty)) push_float(a + 1);
+        else { push_int(a + 1, T_NONE); if (!g.opt) norm_int(ty); }     /* the store itself keeps the low bits */
+        store(ty, off);
         return;
     case O_VLASIZE:
         /* n <= 0 is UB (C11 6.7.6.2p5) */
@@ -2141,10 +2564,14 @@ static void emit_insn(const Insn *x)
         return;
     case O_ADD: case O_SUB: case O_MUL: case O_AND: case O_OR: case O_XOR: case O_SHL:
         push_int(a + 1, T_NONE);
+        off = HERE;
         push_int(a + 2, T_NONE);
         if (o == O_SHL) { i64c(x->width - 1); op(I64_AND); }
         op(o == O_ADD ? I64_ADD : o == O_SUB ? I64_SUB : o == O_MUL ? I64_MUL : o == O_AND ? I64_AND : o == O_OR ? I64_OR
             : o == O_XOR ? I64_XOR : I64_SHL);
+        if (g.opt && o == O_ADD && a[2].kind == '#' && a[2].v < (uint64_t)1 << 31) {
+            last.plus_from = off; last.plus_to = HERE; last.plus = a[2].v;
+        }
         set(ilocal(a));
         return;
     case O_SAR: case O_SHR:
@@ -2184,7 +2611,7 @@ static void emit_insn(const Insn *x)
         t = INT_TYPE(x->width, o < O_ULT);
         push_int(a + 1, t);
         push_int(a + 2, t);
-        op(i64_cmp[o - O_EQ]); op(I64_EXTEND_I32_U); set(ilocal(a));
+        op(i64_cmp[o - O_EQ]); op(I64_EXTEND_I32_U); last.flag = HERE; set(ilocal(a));
         return;
     case O_NEG: push_float(a + 1); op(F64_NEG); set_f(a); return;
     case O_CVT: case O_CVTSAT: emit_cvt(x); return;
@@ -2192,15 +2619,26 @@ static void emit_insn(const Insn *x)
     fail("%.*s: unknown IR at 0x%llx: %.*s", g.f->name.n, g.f->name.p, (unsigned long long)x->addr, insn_text(x).n, insn_text(x).p);
 }
 
+static int is_data(const Section *x);
+#include "wasmopt.h"
+
 /* ---- compiling: how f begins goes to c, its body to machine, the types of its locals to local_types */
 static Code machine = { .paged = 1 };
 static void compile(const Func *f)
 {
     Code *was = c;
-    int i, has_alloca = 0, has_vla = 0;
+    int i, k, has_alloca = 0, has_vla = 0;
     load_body(f);
     memset(&g, 0, sizeof g);
-    g.f = f;
+    g.f = f; g.need = f->need; g.cs_sp = g.budget = NONE;
+    if (opts && opts[f - m.funcs.v].on) {
+        w = opts + (f - m.funcs.v);
+        prepare(f);
+        index_calls();
+        max_reg = w->nregs - 1;
+        g.opt = 1; g.param_reg = w->param_reg;
+    }
+    last_reset(g.opt);
     g.nlocals = f->nw;
     local_types.n = 0;
     g.regs = ANEW(int, max_reg + 1);
@@ -2234,18 +2672,26 @@ static void compile(const Func *f)
     for (i = 0; i < g.nsites; i++) g.sites[i].block = g.block_of[g.sites[i].insn + 1];
     if (g.nsites) check_setjmp();
     layout_frame();
+    if (g.opt && g.cs_active) {
+        int suspends = calls.n;
+        for (i = 0; i < g.nblocks; i++) for (k = 0; k < g.blocks[i].n; k++) suspends |= g.blocks[i].next[k] >= 0 && g.blocks[i].next[k] <= i;
+        if (suspends) g.cs_sp = new_local(I64); else g.cs_active = 0;
+    }
     if (g.cs_active) {
         /* the body first, then the restore/normal entry code in front of it */
         cs_preallocate_locals();
         c = &machine;
-        emit_machine();
+        if (g.opt) emit_structured(); else emit_machine();
         op(END);
         c = was;
+        last_reset(g.opt);
         emit_cs_entry();
     } else {
+        if (g.opt) c = &machine;                /* one piece of code: a value may stay on the stack between them */
         prologue();
         c = &machine;
         if (g.nblocks == 1 && !m.has_sj && !IS_JUMP(body.v[body.n - 1].op)) emit_block(0);
+        else if (g.opt) emit_structured();
         else emit_machine();
         op(END);
         c = was;
@@ -2365,7 +2811,7 @@ static void metadata(const Layout *at, const Func *entry, const Func *exit_hook)
         textf("\"copy_stack\": {\"base\": %llu, ", (unsigned long long)at->cs_base);
         text("\"exports\": {\"cur\": \"__cs_cur\", \"lj\": \"__cs_lj\", \"ljv\": \"__cs_ljv\", \"saved_top\": \"__cs_saved_top\", "
             "\"sl\": \"__cs_sl\", \"sp\": \"__cs_sp\", \"suspend\": \"__cs_suspend\", \"top\": \"__cs_top\", \"vla_seq\": \"__cs_vla_seq\"}, ");
-        textf("\"size\": %d}, ", CS_SIZE);
+        textf("\"size\": %d%s}, ", CS_SIZE, m.opt ? ", \"unwind\": \"return\"" : "");   /* frames are saved when a call returns suspended */
     }
     textf("\"data_end\": %llu, \"entry\": ", (unsigned long long)at->data_end);
     if (entry) json(entry->pyname); else text("null");
@@ -2497,6 +2943,7 @@ static void materialize(const char *out_name)
     for (i = 0; i < m.funcs.n; i++) m.by_addr[i] = i;
     qsort(m.by_addr, m.funcs.n, sizeof(int), cmp_addr);
     name_functions();
+    if (m.opt) optimize();
     /* imports first: they take the first function indices */
     collect();
     for (i = 0; i < m.funcs.n; i++) {
@@ -2652,7 +3099,7 @@ static void materialize(const char *out_name)
 
 static void usage(void)
 {
-    fprintf(stderr, "usage: wasmmat prog.elf -o prog.wasm [--stack N] [--copy-stack] [--yield-loops N]\n");
+    fprintf(stderr, "usage: wasmmat prog.elf -o prog.wasm [-O1] [--stack N] [--copy-stack] [--yield-loops N]\n");
     exit(2);
 }
 static int64_t number(const char *x)
@@ -2673,6 +3120,7 @@ int main(int argc, char **argv)
     for (i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (!strcmp(a, "-o")) { if (++i < argc) out_name = argv[i]; }
+        else if (!strcmp(a, "-O1")) m.opt = 1;
         else if (!strcmp(a, "--copy-stack")) m.copy_stack = 1;
         else if (!strcmp(a, "--stack")) { i++; m.stack_size = number(i < argc ? argv[i] : NULL); }
         else if (!strcmp(a, "--yield-loops")) { i++; m.yield_loops = number(i < argc ? argv[i] : NULL); }
@@ -2688,6 +3136,7 @@ int main(int argc, char **argv)
     elf.data = xmalloc(size);
     if (fread((void *)elf.data, 1, size, in) != (size_t)size) fail("cannot read the file");
     fclose(in);
+    text_base = (const char *)elf.data;
     materialize(out_name);
     return 0;
 }

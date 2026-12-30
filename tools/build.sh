@@ -36,6 +36,7 @@ fi
 # fixes that are not in the branch yet
 grep -q hidden_callees "$TINYCC/tools/wasmmat.py" || patch -s -p1 -d "$TINYCC" < "$top/programs/wasmmat-yield-malloc.patch"
 grep -q MAX_ELF_MODULES "$TINYCC/tools/wasmcore.js" || patch -s -p1 -d "$TINYCC" < "$top/programs/wasmcore-exec.patch"
+grep -q "unwind === 'return'" "$TINYCC/tools/wasmcore.js" || patch -s -p1 -d "$TINYCC" < "$top/programs/wasmcore-unwind.patch"
 [ -x "$TINYCC/py-tcc" ] || (cd "$TINYCC" && ./configure > /dev/null && make py-tcc > "$WORK/tinycc.log" 2>&1)
 
 BUILD_SRC=$WORK/src VOS_PROGRAMS=$top/programs sh "$TINYCC/tools/build_wasm.sh" "$WORK/out" busybox-yield

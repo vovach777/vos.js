@@ -1,9 +1,9 @@
 // The converter ELF -> wasm that is itself wasm: bin/wasmmat.wasm, programs/wasmmat/wasmmat.c built by clang.
-// Same work as src/wasmmat.js, same bytes.
+// Same work as src/wasmmat.js, same bytes.  With `optimize` (-O1) it makes faster programs, which src/wasmmat.js cannot.
 (function (root) {
   'use strict';
 
-  // module: bin/wasmmat.wasm, compiled -> (elf, { stackSize, copyStack, yieldLoops }) -> the wasm bytes
+  // module: bin/wasmmat.wasm, compiled -> (elf, { stackSize, copyStack, yieldLoops, optimize }) -> the wasm bytes
   function create(module) {
     return function materialize(elf, opts) {
       const out = [], said = [];
@@ -17,7 +17,7 @@
         quit: (status) => { stop.status = status; throw stop; }
       } });
       let status;
-      try { status = instance.exports.materialize(opts.copyStack ? 1 : 0, opts.yieldLoops || 0, opts.stackSize || 0); }
+      try { status = instance.exports.materialize(opts.copyStack ? 1 : 0, opts.yieldLoops || 0, opts.stackSize || 0, opts.optimize ? 1 : 0); }
       catch (e) { if (e !== stop) throw e; status = e.status; }
       if (status) throw new Error(new TextDecoder().decode(new Uint8Array(said)).trim().replace('wasmmat: in.elf: ', '') || 'wasmmat: status ' + status);
       const all = new Uint8Array(out.reduce((n, b) => n + b.length, 0));

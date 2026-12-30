@@ -216,10 +216,11 @@ int fprintf(FILE *f, const char *fmt, ...)
 /* ---------------------------------------------------------------- the entry */
 
 int main(int argc, char **argv);
-__attribute__((export_name("materialize"))) int materialize_elf(int copy_stack, int yield_loops, int stack_size)
+__attribute__((export_name("materialize"))) int materialize_elf(int copy_stack, int yield_loops, int stack_size, int optimize)
 {
     char loops[16], stack[16], *argv[10] = { "wasmmat", "in.elf", "-o", "out.wasm" };
     int argc = 4;
+    if (optimize) argv[argc++] = "-O1";
     if (copy_stack) argv[argc++] = "--copy-stack";
     if (yield_loops) { sprintf(loops, "%d", yield_loops); argv[argc++] = "--yield-loops"; argv[argc++] = loops; }
     if (stack_size) { sprintf(stack, "%d", stack_size); argv[argc++] = "--stack"; argv[argc++] = stack; }
