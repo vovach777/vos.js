@@ -4,7 +4,7 @@
   const enc = new TextEncoder();
 
   // on: { ready(), exit(code), fatal(message) }
-  // converter: 'js' (the default) or 'wasm', what turns the programs of tcc into wasm
+  // converter: 'wasm' (the default) or 'js', what turns the programs of tcc into wasm
   function connect(term, worker, on, converter) {
     let running = false;
     const send = (bytes) => worker.postMessage({ type: 'input', bytes });
