@@ -41,7 +41,14 @@ long getcwd(long a0, long a1) { return core_getcwd(a0, a1); }
 CORE(dup, i64)(i64);
 int dup(int a0) { return core_dup(a0); }
 CORE(opendir, i64)(i64);
-long opendir(long a0) { return core_opendir(a0); }
+long opendir(long a0) {
+    /* The core takes 280 bytes for each and never gives them back.  They lie in HEAP_GAP of wasm_libc.c, 4 MB; past it
+       is the heap. */
+    static int dirs;
+    if (dirs == 4 * 1024 * 1024 / 280 - 8) { *(int *)__errno_location() = 12; return 0; }       /* ENOMEM */
+    dirs++;
+    return core_opendir(a0);
+}
 CORE(readdir, i64)(i64);
 long readdir(long a0) { return core_readdir(a0); }
 CORE(closedir, i64)(i64);

@@ -7,7 +7,8 @@
 # Needed: git, curl, tar, patch, make, gcc, python3 (3.12 or newer), clang with wasm-ld and llvm-ar (18 was used,
 # CLANG=, LLVM_AR=), wasm-opt of binaryen (134 was used, WASM_OPT=).  TINYCC=folder: a checkout of vovach777/tinycc,
 # branch wasm, instead of a clone: its library for C is here.
-# VERSION=3.12.8-N: N grows with each build that is published.  HEAP_MB=256: the memory for objects.
+# VERSION=3.12.8-N: N grows with each build that is published.
+# HEAP_MB=256: how far the memory for objects may grow.  START_MB=32: the whole memory of a python3 that just started.
 # VOS_PERIOD=N: how many turns the interpreter makes before other processes and Ctrl-C get their turn (200000).
 set -eu
 top=$(cd "$(dirname "$0")/.." && pwd)
@@ -46,6 +47,7 @@ fix() { grep -q "$1" "$TINYCC/$2" || patch -s -p1 -d "$TINYCC" < "$top/programs/
 fix 'SEEK_CUR counts from' lib/wasm/wasm_libc.c wasm-libc-stdio.patch
 fix 'ifndef HEAP_SIZE' lib/wasm/wasm_libc.c wasm-libc-heap.patch
 fix 'bins_used' lib/wasm/wasm_libc.c wasm-libc-bins.patch
+fix 'HEAP_GROWS' lib/wasm/wasm_libc.c wasm-libc-grow.patch
 
 export PY_TCC=$TINYCC VOS_LIBC=$WORK/python-libc
 CC=$here/cc
@@ -67,7 +69,7 @@ double() {  # name source flags: the C of tcc, where long double is double and c
     python3 "$top/programs/tcc/prepare.py" c "$VOS_LIBC/o/$1.0.i" "$VOS_LIBC/o/$1.i"
     "$CC" $O -c "$VOS_LIBC/o/$1.i" -o "$VOS_LIBC/o/$1.o"
 }
-double wasm_libc "$PY_TCC/lib/wasm/wasm_libc.c" "-DHEAP_SIZE=(${HEAP_MB:-256}UL*1024*1024)"
+double wasm_libc "$PY_TCC/lib/wasm/wasm_libc.c" "-DHEAP_GROWS -DHEAP_SIZE=(${HEAP_MB:-256}UL*1024*1024)"
 double port "$here/port/port.c" ""
 "$CC" $O -c "$C/core.c" -o "$VOS_LIBC/o/core.o"
 "$CC" $O -c "$C/vos.c" -o "$VOS_LIBC/o/vos.o"
@@ -142,13 +144,15 @@ MODLIBS="Modules/_decimal/libmpdec/libmpdec.a Modules/expat/libexpat.a Modules/_
 
 say "wasm; wasm-opt takes a few minutes"
 EXPORT=
-for f in malloc __cs_suspend vos_signal wasmgen_heap_base wasmgen_heap_size wasmgen_heap_mask wasmgen_heap_mask_len; do
+for f in malloc __cs_suspend vos_signal wasmgen_heap_base wasmgen_heap_size wasmgen_heap_mask wasmgen_heap_mask_len __heap_base; do
     EXPORT="$EXPORT -Wl,--export=$f"
 done
 (cd "$B" && "$CLANG" --target=wasm64 -nostdlib -Wl,--no-entry -Wl,--stack-first -Wl,-z,stack-size=8388608 -Wl,--strip-debug \
+    -Wl,--initial-memory=$((${START_MB:-32} * 1048576)) \
     $EXPORT "$VOS_LIBC"/entry.o "$VOS_LIBC"/start.o python_main.o \
     libpython3.12.a $MODLIBS "$VOS_LIBC/libffi.a" "$VOS_LIBC/libsqlite3.a" "$VOS_LIBC/libbz2.a" "$VOS_LIBC/libz.a" "$VOS_LIBC/libvos.a" -o python64.wasm)
-"${WASM_OPT:-wasm-opt}" "$B/python64.wasm" --enable-memory64 --enable-bulk-memory --enable-mutable-globals --enable-sign-ext \
+# -g keeps the names of functions for link.py
+"${WASM_OPT:-wasm-opt}" "$B/python64.wasm" -g --enable-memory64 --enable-bulk-memory --enable-mutable-globals --enable-sign-ext \
     --enable-nontrapping-float-to-int --memory64-lowering --asyncify --pass-arg=asyncify-ignore-imports -O2 \
     --strip-producers --strip-target-features -o "$B/python32.wasm"
 python3 "$C/link.py" "$B/python32.wasm" "$B/python.wasm"
@@ -160,6 +164,6 @@ touch "$B/python"           # sysconfig wants a project folder
 rm -rf "$WORK/python-root"
 PYTHONPATH=$S/Lib "$N/python" -S "$here/pack_lib.py" "$S/Lib" "$here/lib" "$B"/build/lib.*/_sysconfigdata__linux_.py \
     "$WORK/python-root/usr/lib/python3.12"
-python3 "$here/pack_vwpk.py" "${VERSION:-3.12.8-1}" "$B/python.wasm" "$WORK/python-root" "$WORK/python3.vwpk"
+python3 "$here/pack_vwpk.py" "${VERSION:-3.12.8-2}" "$B/python.wasm" "$WORK/python-root" "$WORK/python3.vwpk"
 ls -l "$WORK/python3.vwpk"
 sha256sum "$WORK/python3.vwpk"

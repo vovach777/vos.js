@@ -1,0 +1,98 @@
+--- a/lib/wasm/wasm_libc.c
++++ b/lib/wasm/wasm_libc.c
+@@ -226,7 +226,21 @@
+ #endif
+ /* malloc must return pointers aligned for any type; wasm's default alignment
+    of a byte array is 1, and Hdr is 48 bytes, so align the arena itself. */
++#ifdef HEAP_GROWS
++/* The heap is the last thing in the memory and grows with it, up to HEAP_SIZE.
++   Safari on iOS gives only three memories of a process pages on demand; any
++   other one takes all its bytes at once, so a large array here would cost its
++   whole size for every program that prints a line.
++   Below the heap HEAP_GAP bytes are left for the host: the linker's end of
++   data is what the host is told as the end of the memory, its arena (a record
++   for each opendir) starts there. */
++#define HEAP_GAP (4UL * 1024UL * 1024UL)
++extern unsigned char __heap_base;
++#define wasm_heap ((unsigned char *)((((unsigned long)&__heap_base + 65535UL) & ~65535UL) + HEAP_GAP))
++static size_t heap_now;               /* bytes of the heap that exist */
++#else
+ static unsigned char wasm_heap[HEAP_SIZE] __attribute__((aligned(16)));
++#endif
+ 
+ typedef struct Hdr {
+     size_t size;          /* payload bytes */
+@@ -320,7 +334,13 @@
+ static void heap_init(void)
+ {
+     heap_head = (Hdr *)wasm_heap;
++#ifdef HEAP_GROWS
++    heap_now = __builtin_wasm_memory_size(0) * 65536UL - (unsigned long)wasm_heap;
++    if (heap_now > HEAP_SIZE) heap_now = HEAP_SIZE;
++    heap_head->size = heap_now - sizeof(Hdr);
++#else
+     heap_head->size = HEAP_SIZE - sizeof(Hdr);
++#endif
+     heap_head->next = 0;
+     heap_head->prev = 0;
+     heap_head->fnext = 0;
+@@ -358,6 +378,49 @@
+     }
+ }
+ 
++#ifdef HEAP_GROWS
++/* Makes room for a block of n bytes at the end of the heap: twice the heap, or
++   what the block needs when that is more or when there is no memory for twice.
++   Where the memory cannot grow in place the engine copies it, so the steps are
++   few. */
++static int heap_grow(size_t n)
++{
++    Hdr *h = heap_head;
++    size_t need, to, have;
++    while (h->next) h = h->next;
++    need = heap_now + n + sizeof(Hdr);
++    if (h->free) need -= h->size + sizeof(Hdr);
++    need = (need + 65535UL) & ~65535UL;
++    if (n > HEAP_SIZE || need > HEAP_SIZE) return 0;
++    to = heap_now * 2;
++    if (to < need) to = need;
++    if (to > HEAP_SIZE) to = HEAP_SIZE;
++    for (;; to = need) {
++        /* a forked child can have more memory than its parent had */
++        have = __builtin_wasm_memory_size(0) * 65536UL - (unsigned long)wasm_heap;
++        if (have >= to || (unsigned)__builtin_wasm_memory_grow(0, (to - have) >> 16) != 0xffffffffU) break;
++        if (to == need) return 0;
++    }
++    if (h->free) {
++        free_remove(h);
++        h->size += to - heap_now;
++    } else {
++        Hdr *nh = (Hdr *)(wasm_heap + heap_now);
++        nh->size = to - heap_now - sizeof(Hdr);
++        nh->next = 0;
++        nh->prev = h;
++        nh->free = 1;
++        nh->pad = 0;
++        h->next = nh;
++        heap_mark(nh, sizeof(Hdr));
++        h = nh;
++    }
++    heap_now = to;
++    free_insert(h);
++    return 1;
++}
++#endif
++
+ static void *malloc_impl(size_t n, int high)
+ {
+     Hdr *h, *best = 0;
+@@ -372,6 +435,9 @@
+                 best = h;
+                 if (h->size == n) break;
+             }
++#ifdef HEAP_GROWS
++    if (!best && heap_grow(n)) return malloc_impl(n, high);
++#endif
+     if (!best) return 0;
+     free_remove(best);
+     if (high && best->size >= n + sizeof(Hdr) + 16) {
