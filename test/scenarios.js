@@ -244,6 +244,54 @@
         'print(decimal.Decimal(1) / 7, datetime.date(2026, 12, 30).isoformat())']);
       same(await run(t, 'python3 m.py', 60000), "{'a': [1, 2.5, None]} badc\nTrue e3b0c442\n0.1428571428571428571428571429 2026-12-30");
     }],
+    ['python3: sqlite3, a rollback, a function in Python, a file, Ctrl-C in a query', async (t) => {
+      await type(t, 's.py', ['import sqlite3', 'c = sqlite3.connect("s.db")',
+        'print(c.execute("pragma journal_mode=wal").fetchone(), c.execute("create table t(i integer primary key, s)").rowcount)',
+        'c.executemany("insert into t(s) values(?)", (("я" * (i % 7),) for i in range(3000))); c.commit()',
+        'try:', '    with c: c.execute("delete from t"); raise ValueError', 'except ValueError: pass',
+        'c.create_function("f", 1, lambda x: len(x) * 10)',
+        'print(c.execute("select f(s), count(*) from t group by 1 order by 1 limit 2").fetchall()); c.close()',
+        'c = sqlite3.connect("s.db"); print(c.execute("select count(*), max(s) from t").fetchone(), flush=True)',
+        'try: c.execute("with recursive q(i) as (select 1 union all select i+1 from q) select max(i) from q").fetchone()',
+        'except KeyboardInterrupt: print("stopped", c.execute("pragma integrity_check").fetchone())']);
+      const from = t.mark();
+      t.send('python3 s.py\r');
+      await t.wait(() => /\(3000, /.test(t.since(from)), 60000, 'the rows');
+      await t.sleep(300);
+      t.send('\x03');
+      await t.wait(() => PROMPT.test(t.since(from)), 5000, 'prompt after ^C');
+      same(t.since(from).split('\n').slice(1, 5).join('\n'), "('delete',) -1\n[(0, 429), (10, 429)]\n(3000, 'яяяяяя')\n^Cstopped ('ok',)");
+    }],
+    ['python3: asyncio, bz2, ctypes, a socket that is not there', async (t) => {
+      await type(t, 'a.py', ['import asyncio, bz2, ctypes, socket',
+        'print(bz2.decompress(bz2.compress(b"ab" * 50000)) == b"ab" * 50000, len(bz2.compress(b"ab" * 50000)))',
+        'class P(ctypes.Structure): _fields_ = [("c", ctypes.c_char), ("x", ctypes.c_double), ("n", ctypes.c_long)]',
+        'print(ctypes.sizeof(P), P.x.offset, P(b"a", 1.5, -1).n, ctypes.string_at(b"abc", 2))',
+        'try: ctypes.CDLL("libm.so.6")', 'except OSError as e: print(e)',
+        'try: socket.create_connection(("example.com", 80))', 'except OSError as e: print(e)',
+        'async def f(n): await asyncio.sleep(n / 50); print(n, end=" "); return n * n',
+        'async def main():', '    print(await asyncio.gather(f(3), f(1), f(2)))',
+        '    try: await asyncio.wait_for(asyncio.Event().wait(), 0.05)', '    except TimeoutError: print("timeout", flush=True)',
+        '    await asyncio.sleep(60)',
+        'try: asyncio.run(main())', 'except KeyboardInterrupt: print("stopped")']);
+      const from = t.mark();
+      t.send('python3 a.py\r');
+      await t.wait(() => /\ntimeout\n/.test(t.since(from)), 60000, 'timeout');
+      t.send('\x03');
+      await t.wait(() => PROMPT.test(t.since(from)), 5000, 'prompt after ^C');
+      same(t.since(from).split('\n').slice(1, 8).join('\n'), "True 43\n24 8 -1 b'ab'\n" +
+        'libm.so.6: cannot open, there are no shared libraries in vos.js\n[Errno -4] there is no network in vos.js\n' +
+        '1 2 3 [9, 1, 4]\ntimeout\n^Cstopped');
+    }],
+    ['python3: 200 MB of objects, and a program started from there', async (t) => {
+      await type(t, 'big.py', ['import os, time', 'a = [bytes([i]) * 10**7 for i in range(20)]',
+        'print(sum(len(x) for x in a) // 10**6, a[19][-1], flush=True)', 't = time.time()',
+        'pid = os.fork()', 'if not pid: os._exit(a[7][5])', 'print(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))',
+        'print("fork", round(1000 * (time.time() - t)), "ms")']);
+      const s = await run(t, 'python3 big.py', 120000);
+      same(s.replace(/fork \d+ ms$/, ''), '200 19\n7\n');
+      t.note(s.split('\n').pop());
+    }],
     ['python3: the prompt, Ctrl-C in a loop and in sleep, Ctrl-D', async (t) => {
       const from = t.mark(), ask = (ms) => t.wait(() => />>> $/.test(t.since(from)), ms || 20000, '>>>');
       t.send('python3\r'); await ask();

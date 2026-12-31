@@ -3,9 +3,11 @@
 #
 #   tools/build_python.sh [WORK]     WORK: a folder for sources and objects, build/ by default
 #
-# Makes bin/python.wasm.gz and bin/python-lib.tar.gz.  Needed: git, curl, tar, patch, make, gcc,
-# python3 (3.12 or newer), clang with wasm-ld and llvm-ar (18 was used, CLANG=, LLVM_AR=), wasm-opt of binaryen (134 was
-# used, WASM_OPT=).  TINYCC=folder: a checkout of vovach777/tinycc, branch wasm, instead of a clone: its library for C is here.
+# Makes WORK/python3.vwpk; a published one lies in the repository vos-packages, python3/VERSION/.
+# Needed: git, curl, tar, patch, make, gcc, python3 (3.12 or newer), clang with wasm-ld and llvm-ar (18 was used,
+# CLANG=, LLVM_AR=), wasm-opt of binaryen (134 was used, WASM_OPT=).  TINYCC=folder: a checkout of vovach777/tinycc,
+# branch wasm, instead of a clone: its library for C is here.
+# VERSION=3.12.8-N: N grows with each build that is published.  HEAP_MB=256: the memory for objects.
 # VOS_PERIOD=N: how many turns the interpreter makes before other processes and Ctrl-C get their turn (200000).
 set -eu
 top=$(cd "$(dirname "$0")/.." && pwd)
@@ -28,6 +30,10 @@ fetch musl-1.2.6.tar.gz d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f8
     http://archive.ubuntu.com/ubuntu/pool/universe/m/musl/musl_1.2.6.orig.tar.gz
 fetch zlib-1.3.1.tar.gz 9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23 \
     https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz
+fetch sqlite-amalgamation-3520000.zip 45d0fea15971dd1300e5b509f48ca134621e10d9297713b64618fbca21b325fa \
+    https://sqlite.org/2026/sqlite-amalgamation-3520000.zip
+fetch bzip2-1.0.8.tar.gz ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269 \
+    https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz
 
 if [ -z "${TINYCC:-}" ]; then
     TINYCC=$WORK/tinycc
@@ -38,6 +44,8 @@ TINYCC=$(cd "$TINYCC" && pwd)
 # fixes that are not in the branch yet
 fix() { grep -q "$1" "$TINYCC/$2" || patch -s -p1 -d "$TINYCC" < "$top/programs/$3"; }
 fix 'SEEK_CUR counts from' lib/wasm/wasm_libc.c wasm-libc-stdio.patch
+fix 'ifndef HEAP_SIZE' lib/wasm/wasm_libc.c wasm-libc-heap.patch
+fix 'bins_used' lib/wasm/wasm_libc.c wasm-libc-bins.patch
 
 export PY_TCC=$TINYCC VOS_LIBC=$WORK/python-libc
 CC=$here/cc
@@ -45,18 +53,22 @@ export CLANG=${CLANG:-clang}
 AR=${LLVM_AR:-llvm-ar}
 C=$here/clang
 
-say "C library: the port, parts of musl, zlib"
-rm -rf "$VOS_LIBC"; mkdir -p "$VOS_LIBC/o" "$VOS_LIBC/zlib"
+say "C library: the port, parts of musl, zlib, bzip2, SQLite"
+rm -rf "$VOS_LIBC"; mkdir -p "$VOS_LIBC/o" "$VOS_LIBC/zlib" "$VOS_LIBC/bz2"
 [ -d "$WORK/musl-1.2.6" ] || tar --no-same-owner -xf "$WORK/src/musl-1.2.6.tar.gz" -C "$WORK"
 [ -d "$WORK/zlib-1.3.1" ] || tar --no-same-owner -xf "$WORK/src/zlib-1.3.1.tar.gz" -C "$WORK"
+[ -d "$WORK/bzip2-1.0.8" ] || tar --no-same-owner -xf "$WORK/src/bzip2-1.0.8.tar.gz" -C "$WORK"
+SQ=$WORK/sqlite-amalgamation-3520000
+[ -d "$SQ" ] || python3 -m zipfile -e "$WORK/src/sqlite-amalgamation-3520000.zip" "$WORK"
+grep -q vos_sql_tick "$SQ/sqlite3.c" || patch -s -p1 -d "$SQ" < "$here/sqlite.diff"
 O="-O2 -w -ffreestanding"
-double() {  # name source: the C of tcc, where long double is double and clang has 128 bits
-    "$CC" $O -E -P "$2" -o "$VOS_LIBC/o/$1.0.i"
+double() {  # name source flags: the C of tcc, where long double is double and clang has 128 bits
+    "$CC" $O $3 -E -P "$2" -o "$VOS_LIBC/o/$1.0.i"
     python3 "$top/programs/tcc/prepare.py" c "$VOS_LIBC/o/$1.0.i" "$VOS_LIBC/o/$1.i"
     "$CC" $O -c "$VOS_LIBC/o/$1.i" -o "$VOS_LIBC/o/$1.o"
 }
-double wasm_libc "$PY_TCC/lib/wasm/wasm_libc.c"
-double port "$here/port/port.c"
+double wasm_libc "$PY_TCC/lib/wasm/wasm_libc.c" "-DHEAP_SIZE=(${HEAP_MB:-256}UL*1024*1024)"
+double port "$here/port/port.c" ""
 "$CC" $O -c "$C/core.c" -o "$VOS_LIBC/o/core.o"
 "$CC" $O -c "$C/vos.c" -o "$VOS_LIBC/o/vos.o"
 "$CC" $O -c "$C/entry.c" -o "$VOS_LIBC/entry.o"
@@ -82,8 +94,18 @@ done
 for f in adler32 compress crc32 deflate infback inffast inflate inftrees trees uncompr zutil; do
     "$CC" -O2 -w -c -DHAVE_UNISTD_H "$WORK/zlib-1.3.1/$f.c" -o "$VOS_LIBC/zlib/$f.o"
 done
+for f in blocksort bzlib compress crctable decompress huffman randtable; do
+    "$CC" -O2 -w -c "$WORK/bzip2-1.0.8/$f.c" -o "$VOS_LIBC/bz2/$f.o"
+done
+# No WAL: it wants memory that two processes share.  PRAGMA journal_mode=WAL answers "delete".
+"$CC" -O2 -w -c -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_WAL -DHAVE_LOCALTIME_R=1 -DHAVE_USLEEP=1 \
+    "$SQ/sqlite3.c" -o "$VOS_LIBC/sqlite3.o"
+$AR rcs "$VOS_LIBC/libsqlite3.a" "$VOS_LIBC/sqlite3.o"
+"$CC" -O2 -w -c "$here/ffi/ffi.c" -o "$VOS_LIBC/ffi.o"
+$AR rcs "$VOS_LIBC/libffi.a" "$VOS_LIBC/ffi.o"
 $AR rcs "$VOS_LIBC/libvos.a" "$VOS_LIBC"/o/*.o
 $AR rcs "$VOS_LIBC/libz.a" "$VOS_LIBC"/zlib/*.o
+$AR rcs "$VOS_LIBC/libbz2.a" "$VOS_LIBC"/bz2/*.o
 echo 'typedef int it_is_in_libvos_a;' > "$VOS_LIBC/empty.c"
 "$CC" -c "$VOS_LIBC/empty.c" -o "$VOS_LIBC/empty.o"
 for f in m pthread; do $AR rcs "$VOS_LIBC/lib$f.a" "$VOS_LIBC/empty.o"; done
@@ -108,6 +130,9 @@ rm -rf "$B"; mkdir -p "$B"
 export MODULE_BUILDTYPE=static
 (cd "$B" && CONFIG_SITE=$here/config.site CC=$CC AR=$AR RANLIB=true READELF=true PKG_CONFIG=false CPPFLAGS=$D OPT="-DNDEBUG -O2 -w" \
     ZLIB_CFLAGS="-I$WORK/zlib-1.3.1" ZLIB_LIBS=-lz \
+    BZIP2_CFLAGS="-I$WORK/bzip2-1.0.8" BZIP2_LIBS=-lbz2 \
+    LIBSQLITE3_CFLAGS="-I$SQ" LIBSQLITE3_LIBS=-lsqlite3 \
+    LIBFFI_CFLAGS="-I$here/ffi" LIBFFI_LIBS=-lffi \
     "$S/configure" --host=wasm32-unknown-linux --build=x86_64-pc-linux-gnu --with-build-python="$N/python" \
     --prefix=/usr --disable-ipv6 --disable-shared --without-ensurepip --without-computed-gotos \
     --disable-test-modules > configure.log 2>&1) || { tail -n 5 "$B/configure.log"; exit 1; }
@@ -122,20 +147,19 @@ for f in malloc __cs_suspend vos_signal wasmgen_heap_base wasmgen_heap_size wasm
 done
 (cd "$B" && "$CLANG" --target=wasm64 -nostdlib -Wl,--no-entry -Wl,--stack-first -Wl,-z,stack-size=8388608 -Wl,--strip-debug \
     $EXPORT "$VOS_LIBC"/entry.o "$VOS_LIBC"/start.o python_main.o \
-    libpython3.12.a $MODLIBS "$VOS_LIBC/libz.a" "$VOS_LIBC/libvos.a" -o python64.wasm)
+    libpython3.12.a $MODLIBS "$VOS_LIBC/libffi.a" "$VOS_LIBC/libsqlite3.a" "$VOS_LIBC/libbz2.a" "$VOS_LIBC/libz.a" "$VOS_LIBC/libvos.a" -o python64.wasm)
 "${WASM_OPT:-wasm-opt}" "$B/python64.wasm" --enable-memory64 --enable-bulk-memory --enable-mutable-globals --enable-sign-ext \
     --enable-nontrapping-float-to-int --memory64-lowering --asyncify --pass-arg=asyncify-ignore-imports -O2 \
     --strip-producers --strip-target-features -o "$B/python32.wasm"
 python3 "$C/link.py" "$B/python32.wasm" "$B/python.wasm"
-gzip -9nc "$B/python.wasm" > "$top/bin/python.wasm.gz"
 
 say "the library"
 touch "$B/python"           # sysconfig wants a project folder
 (cd "$B" && _PYTHON_PROJECT_BASE=$B _PYTHON_HOST_PLATFORM=linux-wasm32 PYTHONPATH=$S/Lib \
     _PYTHON_SYSCONFIGDATA_NAME=_sysconfigdata__linux_ "$N/python" -S -m sysconfig --generate-posix-vars)
 rm -rf "$WORK/python-root"
-PYTHONPATH=$S/Lib "$N/python" -S "$here/pack_lib.py" "$S/Lib" "$B"/build/lib.*/_sysconfigdata__linux_.py \
+PYTHONPATH=$S/Lib "$N/python" -S "$here/pack_lib.py" "$S/Lib" "$here/lib" "$B"/build/lib.*/_sysconfigdata__linux_.py \
     "$WORK/python-root/usr/lib/python3.12"
-(cd "$WORK/python-root" && find usr -type f | LC_ALL=C sort |
-    tar -c -T - --format=ustar --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=644) | gzip -n9 > "$top/bin/python-lib.tar.gz"
-ls -l "$top/bin/python.wasm.gz" "$top/bin/python-lib.tar.gz"
+python3 "$here/pack_vwpk.py" "${VERSION:-3.12.8-1}" "$B/python.wasm" "$WORK/python-root" "$WORK/python3.vwpk"
+ls -l "$WORK/python3.vwpk"
+sha256sum "$WORK/python3.vwpk"

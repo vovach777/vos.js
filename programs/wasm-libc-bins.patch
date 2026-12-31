@@ -1,0 +1,77 @@
+--- a/lib/wasm/wasm_libc.c
++++ b/lib/wasm/wasm_libc.c
+@@ -239,7 +239,19 @@
+ } Hdr;
+ 
+ static Hdr *heap_head;
+-static Hdr *free_head;
++/* Free blocks by size: 32 bytes a step below 512, then four steps for each power of two.
++   One list, searched from its newest block, cut the pieces that large freed blocks had
++   left: a program with 50 MB of live data went through 230 MB of the heap. */
++static Hdr *bins[64];
++static unsigned long bins_used;       /* a bit for each list that has blocks */
++static int bin_of(size_t n)
++{
++    int k = 16;
++    if (n < 512) return n >> 5;
++    for (n >>= 7; n >= 8; n >>= 1) k += 4;
++    k += n & 3;
++    return k > 63 ? 63 : k;
++}
+ static int heap_ready;
+ /* One bit per 64 KiB page of wasm_heap that the allocator ever wrote to.
+    A forked child copies only these pages (plus the stack and static data),
+@@ -288,16 +300,19 @@
+ 
+ static void free_insert(Hdr *h)
+ {
++    int b = bin_of(h->size);
+     h->fprev = 0;
+-    h->fnext = free_head;
+-    if (free_head) free_head->fprev = h;
+-    free_head = h;
++    h->fnext = bins[b];
++    if (bins[b]) bins[b]->fprev = h;
++    bins[b] = h;
++    bins_used |= 1UL << b;
+ }
+ 
+ static void free_remove(Hdr *h)
+ {
++    int b = bin_of(h->size);
+     if (h->fprev) h->fprev->fnext = h->fnext;
+-    else free_head = h->fnext;
++    else if (!(bins[b] = h->fnext)) bins_used &= ~(1UL << b);
+     if (h->fnext) h->fnext->fprev = h->fprev;
+     h->fnext = h->fprev = 0;
+ }
+@@ -312,7 +327,7 @@
+     heap_head->fprev = 0;
+     heap_head->free = 1;
+     heap_head->pad = 0;
+-    free_head = heap_head;
++    free_insert(heap_head);
+     heap_ready = 1;
+     heap_mark(wasm_heap, sizeof(Hdr));
+ }
+@@ -346,12 +361,17 @@
+ static void *malloc_impl(size_t n, int high)
+ {
+     Hdr *h, *best = 0;
++    int b;
+     if (!heap_ready) heap_init();
+     n = (n + 15UL) & ~15UL;
+     if (n == 0) n = 16;
+-    /* search only free blocks, not every allocated line in the heap */
+-    for (h = free_head; h; h = h->fnext)
+-        if (h->size >= n) { best = h; break; }
++    /* the smallest free block that is large enough */
++    for (b = bin_of(n); b < 64 && bins_used >> b && !best; b++)
++        for (h = bins[b]; h; h = h->fnext)
++            if (h->size >= n && (!best || h->size < best->size)) {
++                best = h;
++                if (h->size == n) break;
++            }
+     if (!best) return 0;
+     free_remove(best);
+     if (high && best->size >= n + sizeof(Hdr) + 16) {

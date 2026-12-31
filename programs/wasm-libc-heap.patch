@@ -1,0 +1,12 @@
+--- a/lib/wasm/wasm_libc.c
++++ b/lib/wasm/wasm_libc.c
+@@ -221,7 +221,9 @@
+ __attribute__((weak)) long long llabs(long long x) { return x < 0 ? -x : x; }
+ 
+ /* ---------------------------------------------------------------- malloc */
++#ifndef HEAP_SIZE
+ #define HEAP_SIZE (64UL * 1024UL * 1024UL)
++#endif
+ /* malloc must return pointers aligned for any type; wasm's default alignment
+    of a byte array is 1, and Hdr is 48 bytes, so align the arena itself. */
+ static unsigned char wasm_heap[HEAP_SIZE] __attribute__((aligned(16)));

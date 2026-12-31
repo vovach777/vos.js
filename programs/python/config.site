@@ -26,7 +26,6 @@ ac_cv_aligned_required=no
 ac_cv_header_uuid_h=no
 ac_cv_header_uuid_uuid_h=no
 # Modules that need a library or a call that is not here.
-py_cv_module__ctypes=n/a
 py_cv_module__ctypes_test=n/a
 py_cv_module_readline=n/a
 py_cv_module__lzma=n/a
@@ -44,3 +43,5 @@ ac_cv_func_pthread_detach=yes
 ac_cv_search_sem_init='none required'
 # clang calls helpers of its own library for the division of 128-bit numbers: CPython goes without them.
 ac_cv_type___uint128_t=no
+# programs/python/ffi has a dlopen for ctypes, and Python itself has no module to load.
+ac_cv_func_dlopen=no

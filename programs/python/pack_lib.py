@@ -1,4 +1,6 @@
-"""Lays out the standard library for vos.js: pack_lib.py Lib _sysconfigdata.py OUT
+"""Lays out the standard library for vos.js: pack_lib.py Lib OWN _sysconfigdata.py OUT
+
+OWN is programs/python/lib: modules that take the place of those that need a network, threads or a library.
 
 Sources with .pyc beside them, as an installed Python has.  The .pyc are of the unchecked-hash
 kind, so the machine neither compiles them nor looks at the time of the source.  Runs in the
@@ -11,7 +13,7 @@ import sys
 
 # Tests, windows on a screen, installers, and what cannot work without a missing module.
 SKIP_DIRS = {"__pycache__", "test", "tests", "idlelib", "tkinter", "turtledemo", "ensurepip", "lib2to3", "venv",
-             "dbm", "curses", "ctypes", "sqlite3", "msilib", "distutils"}
+             "dbm", "curses", "msilib", "distutils"}
 SKIP_FILES = {"turtle.py", "antigravity.py", "msvcrt.py", "_aix_support.py", "_osx_support.py",
               "_ios_support.py", "nturl2path.py"}
 
@@ -43,9 +45,11 @@ def add_module(out, name, path):
     add(out, os.path.join(head, "__pycache__", tail[:-3] + ".cpython-312.pyc"), pyc)
 
 
-def main(lib, sysconfigdata, out):
+def main(lib, own, sysconfigdata, out):
     for name in files(lib):
         add_module(out, name, os.path.join(lib, name))
+    for name in files(own):
+        add_module(out, name, os.path.join(own, name))
     add_module(out, os.path.basename(sysconfigdata), sysconfigdata)
     add(out, "lib-dynload/README", b"All modules in C are inside python3.\n")
 

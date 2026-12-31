@@ -1,0 +1,22 @@
+--- a/sqlite3.c
++++ b/sqlite3.c
+@@ -96493,6 +96493,11 @@
+   return azTypes[sqlite3_value_type(pMem)-1];
+ }
+ 
++/* vos.js: one thread for all programs.  A loop of a query gives it back from time to time;
++** the function answers 1 when the query has to stop (util.c of _sqlite). */
++int vos_sql_left;
++int (*vos_sql_tick)(void);
++
+ /*
+ ** Execute as much of a VDBE program as we can.
+ ** This is the core of sqlite3_step().
+@@ -96744,6 +96749,7 @@
+   ** faster according to "valgrind --tool=cachegrind" */
+ check_for_interrupt:
+   if( AtomicLoad(&db->u1.isInterrupted) ) goto abort_due_to_interrupt;
++  if( --vos_sql_left<0 && vos_sql_tick && vos_sql_tick() ) goto abort_due_to_interrupt;
+ #ifndef SQLITE_OMIT_PROGRESS_CALLBACK
+   /* Call the progress callback if it is configured and the required number
+   ** of VDBE ops have been executed (either since this invocation of

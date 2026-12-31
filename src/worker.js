@@ -4,7 +4,7 @@
 // worker -> page:  {type:'ready'}, {type:'output', bytes}, {type:'exit', code}, {type:'fatal', message}
 'use strict';
 
-importScripts('memfs.js', 'host.js', '../core/wasmproc.js', '../core/wasmterm.js', '../core/wasmcore.js', '../bin/applets.js',
+importScripts('memfs.js', 'host.js', '../core/wasmproc.js', '../core/wasmterm.js', '../core/wasmcore.js', 'vwpk.js', '../bin/applets.js',
   'wasmmat.js', 'wasmmat-wasm.js');
 
 const HIGH_WATER = 256 * 1024;        // bytes the page has not drawn yet before the machine waits
@@ -42,15 +42,29 @@ const io = {
 };
 
 async function load(name) {
-  const r = await fetch('../bin/' + name);
+  const r = await fetch(name.startsWith('../') ? name : '../bin/' + name);
   if (!r.ok) throw new Error(name + ': HTTP ' + r.status);
   return r;
 }
 
-// The files of python3 are kept packed: 47 MB of wasm would not fit into the repository otherwise.
+// python3 lives in the repository vos-packages, beside this one: on GitHub Pages both are folders of one site.
+const PYTHON = '../../vos-packages/python3/3.12.8-1/python3.vwpk';
+
+async function loadPython(fs) {
+  const files = await self.Vwpk.read(new Uint8Array(await (await load(PYTHON)).arrayBuffer()));
+  for (const [name, b] of files) if (name.startsWith('files/')) put(fs, name.slice(5), b);
+  return { name: 'python3', moduleBytes: files.get('code/python3.wasm') };
+}
+
 async function loadGz(name) {
   const r = new Response((await load(name)).body.pipeThrough(new DecompressionStream('gzip')));
   return new Uint8Array(await r.arrayBuffer());
+}
+
+function put(fs, p, b) {
+  for (let i = p.indexOf('/', 1); i > 0; i = p.indexOf('/', i + 1))
+    try { fs.mkdir(p.slice(0, i)); } catch (e) { if (e.code !== 'EEXIST') throw e; }
+  fs.writeFile(p, b, 0o644);
 }
 
 // A tar (ustar, files only) into the file system
@@ -58,9 +72,7 @@ function untar(fs, tar) {
   const str = (at, n) => { const b = tar.subarray(at, at + n), z = b.indexOf(0); return new TextDecoder().decode(z < 0 ? b : b.subarray(0, z)); };
   for (let at = 0; tar[at]; ) {
     const size = parseInt(str(at + 124, 12), 8), p = '/' + str(at, 100);
-    for (let i = p.indexOf('/', 1); i > 0; i = p.indexOf('/', i + 1))
-      try { fs.mkdir(p.slice(0, i)); } catch (e) { if (e.code !== 'EEXIST') throw e; }
-    fs.writeFile(p, tar.subarray(at + 512, at + 512 + size), 0o644);
+    put(fs, p, tar.subarray(at + 512, at + 512 + size));
     at += 512 + Math.ceil(size / 512) * 512;
   }
 }
@@ -75,7 +87,7 @@ function makeFs(busybox, tccLib) {
   for (const a of APPLETS) fs.symlink('busybox', '/bin/' + a);
   untar(fs, tccLib);
   fs.writeFile('/bin/tcc', 'tcc.wasm is fetched on the first run.\n', 0o755);
-  fs.writeFile('/bin/python3', 'python.wasm is fetched on the first run.\n', 0o755);
+  fs.writeFile('/bin/python3', 'python3 is fetched on the first run.\n', 0o755);
   fs.symlink('python3', '/bin/python');
   fs.writeFile('/etc/passwd', 'root:x:0:0:root:' + HOME + ':/bin/sh\n');
   fs.writeFile('/etc/group', 'root:x:0:\n');
@@ -124,8 +136,7 @@ async function start(msg) {
         .then((b) => (tcc = { name: 'tcc', moduleBytes: new Uint8Array(b) })).catch(failed);
     }
     if (name === 'python3' || name === 'python') {
-      return python || Promise.all([loadGz('python.wasm.gz'), loadGz('python-lib.tar.gz')])
-        .then(([wasm, lib]) => { untar(fs, lib); return (python = { name: 'python3', moduleBytes: wasm }); }).catch(failed);
+      return python || loadPython(fs).then((p) => (python = p)).catch(failed);
     }
     return null;
   };
