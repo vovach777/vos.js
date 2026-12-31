@@ -27,6 +27,17 @@
       await t.wait(() => /echo abX$/.test(t.screen()), 3000, 'echo of typing');
       same(await run(t, '\x7fc'), 'abc');
     }],
+    // here and not with the rest of python3: the later, the more memory earlier programs have left, and a phone has little
+    ['python3: print; the first run fetches it', async (t) => {
+      const at = [Date.now()];
+      for (let i = 0; i < 2; i++) { same(await run(t, "python3 -c 'print(6*7)'", 120000), '42'); at.push(Date.now()); }
+      t.note('first run ' + (at[1] - at[0]) + ' ms, the second ' + (at[2] - at[1]) + ' ms');
+    }],
+    ['python3: 200 MB of objects', async (t) => {
+      await type(t, 'big.py', ['a = [bytes([i]) * 10**7 for i in range(20)]',
+        'print(sum(len(x) for x in a) // 10**6, [x[-1] for x in a] == list(range(20)))']);
+      same(await run(t, 'python3 big.py', 120000), '200 True');
+    }],
     ['echo hi | cat', async (t) => same(await run(t, 'echo hi | cat'), 'hi')],
     ['ls', async (t) => {
       need((await run(t, 'ls')).includes('readme.txt'), 'no readme.txt');
@@ -217,11 +228,6 @@
       const s = await run(t, 'tcc sj.c -o sj && ./sj; echo $?', 60000);
       need(s.includes('ISO C 7.13.1.1') && !s.endsWith('\n0'), s);
     }],
-    ['python3: print; the first run fetches it', async (t) => {
-      const at = [Date.now()];
-      for (let i = 0; i < 2; i++) { same(await run(t, "python3 -c 'print(6*7)'", 120000), '42'); at.push(Date.now()); }
-      t.note('first run ' + (at[1] - at[0]) + ' ms, the second ' + (at[2] - at[1]) + ' ms');
-    }],
     ['python3: a traceback and the exit status', async (t) => {
       await type(t, 'z.py', ['import sys', 'print("до", 2**70, 0.1 + 0.2)', 'sys.stdout.flush()', '1/0']);
       same(await run(t, 'python3 z.py; echo $?', 60000), 'до 1180591620717411303424 0.30000000000000004\n' +
@@ -301,11 +307,6 @@
       const turns = +s.match(/turns (\d+)$/)[1];
       if (turns < 3) throw new Error(`the writers did not overlap: ${turns} turns`);
       t.note(`${turns} turns`);
-    }],
-    ['python3: 200 MB of objects', async (t) => {
-      await type(t, 'big.py', ['a = [bytes([i]) * 10**7 for i in range(20)]',
-        'print(sum(len(x) for x in a) // 10**6, [x[-1] for x in a] == list(range(20)))']);
-      same(await run(t, 'python3 big.py', 120000), '200 True');
     }],
     // apart from the 200 MB: fork copies all the memory in use, and a phone may not have it twice
     ['python3: fork, the child has a copy of its own', async (t) => {
