@@ -283,13 +283,38 @@
         'libm.so.6: cannot open, there are no shared libraries in vos.js\n[Errno -4] there is no network in vos.js\n' +
         '1 2 3 [9, 1, 4]\ntimeout\n^Cstopped');
     }],
-    ['python3: 200 MB of objects, and a program started from there', async (t) => {
-      await type(t, 'big.py', ['import os, time', 'a = [bytes([i]) * 10**7 for i in range(20)]',
-        'print(sum(len(x) for x in a) // 10**6, a[19][-1], flush=True)', 't = time.time()',
-        'pid = os.fork()', 'if not pid: os._exit(a[7][5])', 'print(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))',
-        'print("fork", round(1000 * (time.time() - t)), "ms")']);
-      const s = await run(t, 'python3 big.py', 120000);
-      same(s.replace(/fork \d+ ms$/, ''), '200 19\n7\n');
+    ['python3: three programs write to one sqlite3 database', async (t) => {
+      await type(t, 'w.py', ['import sqlite3, sys, time', 'c = sqlite3.connect("w.db", timeout=5, isolation_level=None)',
+        'for i in range(30):', '    c.execute("begin immediate")', '    n = c.execute("select n from total").fetchone()[0]',
+        '    time.sleep(0.004)  # the others run here, and must wait for the lock',
+        '    c.execute("insert into t values(?, ?)", (sys.argv[1], i))',
+        '    c.execute("update total set n = ?", (n + 1,)); c.execute("commit"); time.sleep(0.004)']);
+      await type(t, 'r.py', ['import sqlite3, sys', 'c = sqlite3.connect("w.db")',
+        'if len(sys.argv) > 1: c.executescript("create table t(who, i); create table total(n); insert into total values(0)")',
+        'else:', '    print(c.execute("select who, count(*), sum(i) from t group by 1 order by 1").fetchall())',
+        '    print(c.execute("select n from total").fetchone(), c.execute("pragma integrity_check").fetchone())',
+        '    w = [x for x, in c.execute("select who from t order by rowid")]', '    print("turns", sum(a != b for a, b in zip(w, w[1:])))']);
+      same(await run(t, 'python3 r.py new', 60000), '');
+      same(await run(t, '(for w in a b c; do python3 w.py $w & done; wait)', 60000), '');
+      const s = await run(t, 'python3 r.py', 60000);
+      same(s.replace(/turns \d+$/, ''), "[('a', 30, 435), ('b', 30, 435), ('c', 30, 435)]\n(90,) ('ok',)\n");
+      const turns = +s.match(/turns (\d+)$/)[1];
+      if (turns < 3) throw new Error(`the writers did not overlap: ${turns} turns`);
+      t.note(`${turns} turns`);
+    }],
+    ['python3: 200 MB of objects', async (t) => {
+      await type(t, 'big.py', ['a = [bytes([i]) * 10**7 for i in range(20)]',
+        'print(sum(len(x) for x in a) // 10**6, [x[-1] for x in a] == list(range(20)))']);
+      same(await run(t, 'python3 big.py', 120000), '200 True');
+    }],
+    // apart from the 200 MB: fork copies all the memory in use, and a phone may not have it twice
+    ['python3: fork, the child has a copy of its own', async (t) => {
+      await type(t, 'fork.py', ['import os, time', 'a = [bytes([i]) * 10**6 for i in range(10)]; d = {"n": 1}', 't = time.time()',
+        'pid = os.fork()', 'if not pid:', '    d["n"] += 1; a[3] = b""', '    print("child", d, sum(map(len, a)), a[9][-1], flush=True)',
+        '    os._exit(a[7][5])', 'print("code", os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))',
+        'print("parent", d, sum(map(len, a)), a[3][-1])', 'print("fork", round(1000 * (time.time() - t)), "ms")']);
+      const s = await run(t, 'python3 fork.py', 60000);
+      same(s.replace(/fork \d+ ms$/, ''), "child {'n': 2} 9000000 9\ncode 7\nparent {'n': 1} 10000000 3\n");
       t.note(s.split('\n').pop());
     }],
     ['python3: the prompt, Ctrl-C in a loop and in sleep, Ctrl-D', async (t) => {
