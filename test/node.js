@@ -1,7 +1,8 @@
 // The scenarios in node: the real src/worker.js in a worker thread, the screen
 // is @xterm/headless.  This is not a browser; test/index.html is for that.
 //
-//   npm install && node test/node.js [--js] [path to another busybox.wasm]
+//   npm install && node test/node.js [--js] [--big] [path to another busybox.wasm]
+//   --big: only the scenario with 200 MB, it is not in the usual list
 //   --js: programs of tcc go through src/wasmmat.js, not bin/wasmmat.wasm
 'use strict';
 const path = require('path');
@@ -31,7 +32,7 @@ if (!isMainThread) {
   const web = { postMessage: (m) => w.postMessage(m), set onmessage(f) { w.on('message', (data) => f({ data })); },
     set onerror(f) { w.on('error', (e) => f(e)); } };
   const term = new Terminal({ rows: 24, cols: 80, scrollback: 5000, allowProposedApi: true });
-  const args = process.argv.slice(2), js = args[0] === '--js' && !!args.shift();
+  const args = process.argv.slice(2), js = args[0] === '--js' && !!args.shift(), big = args[0] === '--big' && !!args.shift();
   const program = args[0] && path.resolve(args[0]);
-  VosTest.runAll(term, web, program, (s) => console.log(s), js ? 'js' : 'wasm').then((bad) => process.exit(bad ? 1 : 0));
+  VosTest.runAll(term, web, program, (s) => console.log(s), js ? 'js' : 'wasm', big).then((bad) => process.exit(bad ? 1 : 0));
 }

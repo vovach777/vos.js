@@ -25,9 +25,13 @@
   out(navigator.userAgent, true);
   const term = new Terminal({ rows: 24, cols: 80, scrollback: 5000, fontSize: 11, allowProposedApi: true });
   term.open(document.getElementById('terminal'));
-  const converter = new URLSearchParams(location.search).get('wasmmat') || 'wasm';
+  const query = new URLSearchParams(location.search), converter = query.get('wasmmat') || 'wasm';
   out('ELF -> wasm: ' + converter + (converter === 'js' ? '' : ' (?wasmmat=js: the one in JS)'), true);
-  VosTest.runAll(term, new Worker('../src/worker.js'), undefined, out, converter)
+  const worker = new Worker('../src/worker.js');
+  // Back from another page the browser may show this one as it was, and until then keeps its machine: hundreds of megabytes
+  addEventListener('pagehide', () => worker.terminate());
+  addEventListener('pageshow', (e) => { if (e.persisted) location.reload(); });
+  VosTest.runAll(term, worker, undefined, out, converter, query.has('big'))
     .then((bad) => { document.title = bad ? 'FAIL ' + bad : 'PASS'; });
 </script>
 </body>

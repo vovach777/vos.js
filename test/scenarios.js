@@ -20,23 +20,21 @@
   }
   const same = (got, want) => need(got === want, 'got ' + JSON.stringify(got) + ', want ' + JSON.stringify(want));
 
+  // Apart from the rest, in test/?big and node test/node.js --big: a phone may close the page for it.
+  const big = [
+    ['python3: 200 MB of objects', async (t) => {
+      await type(t, 'big.py', ['a = [bytes([i]) * 10**7 for i in range(20)]',
+        'print(sum(len(x) for x in a) // 10**6, [x[-1] for x in a] == list(range(20)))']);
+      same(await run(t, 'python3 big.py', 120000), '200 True');
+    }]
+  ];
+
   const list = [
     ['prompt', async (t) => { await t.wait(() => PROMPT.test(t.screen()), 30000, 'prompt'); }],
     ['typing is echoed, backspace works', async (t) => {
       t.send('echo abX');
       await t.wait(() => /echo abX$/.test(t.screen()), 3000, 'echo of typing');
       same(await run(t, '\x7fc'), 'abc');
-    }],
-    // here and not with the rest of python3: the later, the more memory earlier programs have left, and a phone has little
-    ['python3: print; the first run fetches it', async (t) => {
-      const at = [Date.now()];
-      for (let i = 0; i < 2; i++) { same(await run(t, "python3 -c 'print(6*7)'", 120000), '42'); at.push(Date.now()); }
-      t.note('first run ' + (at[1] - at[0]) + ' ms, the second ' + (at[2] - at[1]) + ' ms');
-    }],
-    ['python3: 200 MB of objects', async (t) => {
-      await type(t, 'big.py', ['a = [bytes([i]) * 10**7 for i in range(20)]',
-        'print(sum(len(x) for x in a) // 10**6, [x[-1] for x in a] == list(range(20)))']);
-      same(await run(t, 'python3 big.py', 120000), '200 True');
     }],
     ['echo hi | cat', async (t) => same(await run(t, 'echo hi | cat'), 'hi')],
     ['ls', async (t) => {
@@ -228,6 +226,11 @@
       const s = await run(t, 'tcc sj.c -o sj && ./sj; echo $?', 60000);
       need(s.includes('ISO C 7.13.1.1') && !s.endsWith('\n0'), s);
     }],
+    ['python3: print; the first run fetches it', async (t) => {
+      const at = [Date.now()];
+      for (let i = 0; i < 2; i++) { same(await run(t, "python3 -c 'print(6*7)'", 120000), '42'); at.push(Date.now()); }
+      t.note('first run ' + (at[1] - at[0]) + ' ms, the second ' + (at[2] - at[1]) + ' ms');
+    }],
     ['python3: a traceback and the exit status', async (t) => {
       await type(t, 'z.py', ['import sys', 'print("до", 2**70, 0.1 + 0.2)', 'sys.stdout.flush()', '1/0']);
       same(await run(t, 'python3 z.py; echo $?', 60000), 'до 1180591620717411303424 0.30000000000000004\n' +
@@ -308,7 +311,6 @@
       if (turns < 3) throw new Error(`the writers did not overlap: ${turns} turns`);
       t.note(`${turns} turns`);
     }],
-    // apart from the 200 MB: fork copies all the memory in use, and a phone may not have it twice
     ['python3: fork, the child has a copy of its own', async (t) => {
       await type(t, 'fork.py', ['import os, time', 'a = [bytes([i]) * 10**6 for i in range(10)]; d = {"n": 1}', 't = time.time()',
         'pid = os.fork()', 'if not pid:', '    d["n"] += 1; a[3] = b""', '    print("child", d, sum(map(len, a)), a[9][-1], flush=True)',
@@ -352,7 +354,8 @@
   ];
 
   // Runs the list.  out(line) is called for each result; returns the number of failures.
-  async function runAll(term, worker, program, out, converter) {
+  // onlyBig: the scenarios of `big` and not of `list`
+  async function runAll(term, worker, program, out, converter, onlyBig) {
     let fatal = null, exitCode = null, note = '';
     const machine = root.VosMachine.connect(term, worker, {
       ready() {}, exit(code) { exitCode = code; }, fatal(m, stack) { fatal = m + '\n' + stack; }
@@ -390,9 +393,10 @@
       },
       async exited(ms) { await t.wait(() => exitCode !== null, ms, 'exit'); const c = exitCode; exitCode = null; return c; }
     };
+    const chosen = onlyBig ? [list[0], ...big] : list;
     let bad = 0, good = 0;
     machine.start(program);
-    for (const [name, fn] of list) {
+    for (const [name, fn] of chosen) {
       note = '';
       const t0 = Date.now();
       try { await fn(t); good++; out('PASS ' + name + ' (' + (Date.now() - t0) + ' ms' + (note ? '; ' + note : '') + ')', true); }
@@ -404,7 +408,7 @@
         await sleep(300);
       }
     }
-    out(good + '/' + list.length + (fatal ? ' (the machine stopped)' : ''), !bad);
+    out(good + '/' + chosen.length + (fatal ? ' (the machine stopped)' : ''), !bad);
     return bad;
   }
 
