@@ -97,6 +97,8 @@ class Scheduler {
     this.clockMs = 0;
     this.sliceMs = 10;   // yield to the host event loop at least this often
     this.lastPid = 0;    // round-robin cursor for pickRunnable()
+    this.stopWhenRootExits = false; // the OS session: finish when the command ends
+    this.pauseYieldMs = 20; // onPauseYield: only after this long in quantum pauses
   }
   allocatePid() {
     let p = this.nextPid++;
@@ -215,6 +217,11 @@ class Scheduler {
   async runAsync() {
     const sliceMs = this.sliceMs;
     const hostNow = () => (this.host.now ? Number(this.host.now()) : Date.now());
+    let pauseYieldMs = Number(this.host.pauseYieldMs !== undefined
+      ? this.host.pauseYieldMs : this.pauseYieldMs);
+    if (!Number.isFinite(pauseYieldMs) || pauseYieldMs < 0) pauseYieldMs = 20;
+    const hasPauseYield = typeof this.host.onPauseYield === 'function';
+    let pauseStart = null;
     let sliceStart = hostNow();
     for (;;) {
       if (this.host.hasPendingInterrupt && this.host.hasPendingInterrupt()) {
@@ -240,11 +247,34 @@ class Scheduler {
         break;
       }
       this.step(proc);
+      if (this.stopWhenRootExits && this.root && this.root.status === 'exited') {
+        for (const p of this.procs.values()) if (p.status !== 'exited') this.finish(p, 0, 15);
+        break;
+      }
       if (proc.status === 'quantum') {
         // --yield-loops: the wasm code asked for a scheduler slice; give the
         // event loop one turn (so a Ctrl-C or a worker message is delivered)
         // and resume at the loop header from the saved frame.
+        if (pauseStart === null) pauseStart = hostNow();
         if (this.host.yieldToHost) await this.host.yieldToHost();
+        // Optional cheap host hook: only after a long continuous run of
+        // quantum pauses (wall time, no per-loop host call).  Returning false
+        // stops the scheduler (as SIGINT does); undefined/true continues.
+        if (hasPauseYield) {
+          const elapsed = hostNow() - pauseStart;
+          if (elapsed >= pauseYieldMs) {
+            const keepGoing = await this.host.onPauseYield(this, {
+              elapsedMs: elapsed, pauseYieldMs, proc
+            });
+            pauseStart = hostNow();
+            if (keepGoing === false) {
+              for (const p of this.procs.values()) {
+                if (p.status !== 'exited') this.finish(p, 0, 2);
+              }
+              break;
+            }
+          }
+        }
         if (proc.status === 'quantum') proc.status = 'ready';
         sliceStart = hostNow();
         if (this.host.hasPendingInterrupt && this.host.hasPendingInterrupt()) {
@@ -252,6 +282,7 @@ class Scheduler {
         }
         continue;
       }
+      pauseStart = null;
       if (this.host.yieldToHost && hostNow() - sliceStart >= sliceMs) {
         await this.host.yieldToHost();
         sliceStart = hostNow();

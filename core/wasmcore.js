@@ -582,6 +582,86 @@ function create(host, options) {
     if (obj.kind === 'pipe') return pipeStat(obj.pipe.len);
     try { return hcall(currentProc, 'fstat', obj.nodeFd); } catch (e) { if (e === HOST_SUSPEND) throw e; return null; }
   }
+
+  // POSIX record locks (fcntl F_GETLK/F_SETLK/F_SETLKW), per file inode and
+  // byte range, owned by a process pid.  They belong to the machine (this
+  // closure), not to a process: fork() does not inherit them, exec keeps the
+  // pid's locks, close() of any fd to the file or process exit releases all
+  // of that pid's locks on the file.
+  const recordLocks = new Map(); // "dev:ino" -> [{ pid, type, start, end }]
+                                  // type 0 = F_RDLCK, 1 = F_WRLCK; end null = EOF
+  function lockKeyOfStat(st) {
+    if (!st || (st.dev === undefined && st.ino === undefined)) return null;
+    return String(st.dev || 0) + ':' + String(st.ino || 0);
+  }
+  function lockKeyOfObj(obj) {
+    if (!obj || obj.kind !== 'file') return null;
+    if (obj.lockKey !== undefined) return obj.lockKey;
+    try {
+      const st = hcall(currentProc, 'fstat', obj.nodeFd);
+      obj.lockKey = lockKeyOfStat(st);
+    } catch (e) { if (e === HOST_SUSPEND) throw e; obj.lockKey = null; }
+    return obj.lockKey;
+  }
+  function lockOverlap(aStart, aEnd, bStart, bEnd) {
+    return (aEnd === null || bStart < aEnd) && (bEnd === null || aStart < bEnd);
+  }
+  function findLockConflict(key, pid, type, start, end) {
+    const list = recordLocks.get(key);
+    if (!list) return null;
+    for (const seg of list) {
+      if (seg.pid === pid) continue;
+      if (seg.type === 0 && type === 0) continue;   // two shared locks are compatible
+      if (lockOverlap(start, end, seg.start, seg.end)) return seg;
+    }
+    return null;
+  }
+  function replaceLockRange(key, pid, type, start, end) {
+    const old = recordLocks.get(key) || [];
+    const keep = [];
+    for (const seg of old) {
+      if (seg.pid !== pid || !lockOverlap(start, end, seg.start, seg.end)) {
+        keep.push(seg);
+        continue;
+      }
+      if (seg.start < start)
+        keep.push({ pid: seg.pid, type: seg.type, start: seg.start, end: start });
+      if (end !== null && (seg.end === null || seg.end > end))
+        keep.push({ pid: seg.pid, type: seg.type, start: end, end: seg.end });
+    }
+    if (type !== 2) keep.push({ pid: pid, type: type, start: start, end: end });
+    keep.sort((a, b) => a.pid !== b.pid ? a.pid - b.pid
+      : (a.start < b.start ? -1 : (a.start > b.start ? 1 : 0)));
+    const merged = [];
+    for (const seg of keep) {
+      const last = merged.length ? merged[merged.length - 1] : null;
+      if (last && last.pid === seg.pid && last.type === seg.type &&
+          (last.end === null || seg.start <= last.end)) {
+        if (last.end === null || seg.end === null) last.end = null;
+        else if (seg.end > last.end) last.end = seg.end;
+      } else {
+        merged.push({ pid: seg.pid, type: seg.type, start: seg.start, end: seg.end });
+      }
+    }
+    if (merged.length) recordLocks.set(key, merged);
+    else recordLocks.delete(key);
+  }
+  function releaseLocksOnKey(key, pid) {
+    const list = recordLocks.get(key);
+    if (!list) return;
+    const keep = list.filter((seg) => seg.pid !== pid);
+    if (keep.length) recordLocks.set(key, keep);
+    else recordLocks.delete(key);
+  }
+  function releaseAllLocks(pid) {
+    for (const key of [...recordLocks.keys()]) releaseLocksOnKey(key, pid);
+  }
+  function releaseLocksOnClose(obj) {
+    const p = currentProc;
+    if (!p) return;
+    const key = lockKeyOfObj(obj);
+    if (key) releaseLocksOnKey(key, p.pid);
+  }
   function jsStat(kind, p) {
     try {
       if (devFdNumber(p) !== null) {
@@ -959,6 +1039,7 @@ function create(host, options) {
         if (popenFds.has(f)) { popenFds.delete(f); return 0; }
         const obj = fdTable.get(f);
         if (!obj) { setErrno(9); return -1; }
+        releaseLocksOnClose(obj);
         fdTable.delete(f);
         fdFlags.delete(f);
         dropFdRef(obj);
@@ -1047,7 +1128,10 @@ function create(host, options) {
           return BigInt(res.n);
         }
         if (obj.kind === 'file' && isTtyFd(obj.nodeFd)) {
-          terminal.outputBytes(b, obj.nodeFd);
+          // Go through hcall: the host's writeTerminal may return a Promise
+          // (output backpressure), and the process must stay suspended while
+          // the bytes are not yet accepted by the page.
+          hcall(proc, 'writeTerminal', obj.nodeFd, terminal.encodeOutput(b));
           return BigInt(len);
         }
         const r = jsWrite(f, b, 0, len);
@@ -1227,7 +1311,10 @@ function create(host, options) {
         const obj = fdTable.get(o);
         if (!obj) { setErrno(9); return -1; }
         const old = fdTable.get(n);
-        if (old) { fdTable.delete(n); fdFlags.delete(n); dropFdRef(old); }
+        if (old) {
+          releaseLocksOnClose(old);
+          fdTable.delete(n); fdFlags.delete(n); dropFdRef(old);
+        }
         obj.refs++;
         fdTable.set(n, obj);
         fdFlags.delete(n);
@@ -1488,7 +1575,8 @@ function create(host, options) {
         const ta = target.rt ? (target.rt.sigActions.get(s) || { handler: 0n, mask: 0n, flags: 0 }) : { handler: 0n, mask: 0n, flags: 0 };
         if (ta.handler === 1n) return 0;
         if (ta.handler > 1n) {
-          if (target.pending && target.pending.kind === 'host' && !target.pending.settled)
+          if (target.pending && ((target.pending.kind === 'host' && !target.pending.settled) ||
+              target.pending.kind === 'lock'))
             target.pending.interrupted = true;
           target.rt.sigPending |= sigBit(s);
           if (target.status === 'blocked') target.status = 'ready';
@@ -1807,10 +1895,75 @@ function create(host, options) {
         }
         if (f < 0 || !fdTable.has(f)) { setErrno(9); return -1; }
         if (c === 5 || c === 6 || c === 7) {   // F_GETLK/F_SETLK/F_SETLKW
-          if (c === 5 && Number(arg)) {
-            const dv = new DataView(memory.buffer);
-            dv.setInt16(Number(arg), 2, true);   // F_UNLCK
+          const ptr = Number(arg);
+          if (!ptr) { setErrno(14); return -1; }        // EFAULT
+          const locked = proc.pending && proc.pending.kind === 'lock' ? proc.pending : null;
+          if (locked) {
+            if (locked.interrupted) {
+              proc.pending = null;
+              setErrno(4);                             // EINTR
+              return -1;
+            }
+            proc.pending = null;
           }
+          const obj = fileFd(f);
+          if (!obj) { setErrno(9); return -1; }
+          const key = lockKeyOfObj(obj);
+          if (!key) { setErrno(9); return -1; }
+          const dv = new DataView(memory.buffer);
+          // struct flock (LP64, 32 bytes): short l_type, short l_whence,
+          // 4 bytes padding, off_t l_start, off_t l_len, pid_t l_pid.
+          const ltype = dv.getInt16(ptr, true);
+          const whence = dv.getInt16(ptr + 2, true);
+          const rawStart = dv.getBigInt64(ptr + 8, true);
+          const rawLen = dv.getBigInt64(ptr + 16, true);
+          if (ltype !== 0 && ltype !== 1 && ltype !== 2) { setErrno(22); return -1; }
+          if (whence !== 0 && whence !== 1 && whence !== 2) { setErrno(22); return -1; }
+          let base = 0n;
+          if (whence === 1)
+            base = BigInt(obj.pos === null || obj.pos === undefined ? 0 : obj.pos);
+          else if (whence === 2) {
+            const st = statOfFd(f);
+            base = st ? BigInt(Math.trunc(Number(st.size || 0))) : 0n;
+          }
+          let start = base + rawStart;
+          let end;
+          if (rawLen === 0n) end = null;
+          else if (rawLen > 0n) end = start + rawLen;
+          else { end = start; start = start + rawLen; }
+          if (start < 0n) { setErrno(22); return -1; }
+          if (c === 5) {
+            const conflict = ltype === 2 ? null
+              : findLockConflict(key, proc.pid, ltype, start, end);
+            if (conflict) {
+              dv.setInt16(ptr, conflict.type, true);
+              dv.setInt16(ptr + 2, 0, true);
+              dv.setBigInt64(ptr + 8, conflict.start, true);
+              dv.setBigInt64(ptr + 16,
+                conflict.end === null ? 0n : conflict.end - conflict.start, true);
+              dv.setInt32(ptr + 24, conflict.pid | 0, true);
+            } else {
+              dv.setInt16(ptr, 2, true);               // F_UNLCK
+            }
+            return 0;
+          }
+          if (ltype !== 2) {
+            const conflict = findLockConflict(key, proc.pid, ltype, start, end);
+            if (conflict) {
+              if (c === 7 && meta.copy_stack) {
+                proc.pending = {
+                  kind: 'lock', key: key, pid: proc.pid, type: ltype,
+                  start: start, end: end,
+                  canRun: () => !findLockConflict(key, proc.pid, ltype, start, end)
+                };
+                proc.suspend('blocked');
+                return 0;
+              }
+              setErrno(11);                           // EAGAIN
+              return -1;
+            }
+          }
+          replaceLockRange(key, proc.pid, ltype, start, end);
           return 0;
         }
         if (c === 1) return fdFlags.get(f) || 0; // F_GETFD
@@ -1943,6 +2096,17 @@ function create(host, options) {
   // scratch), so no state leaks from the previous child.
   const instancePools = new Map();
   const MAX_POOLED_INSTANCES = 2;
+  // Bound the total wasm memory kept by the pool.  Two busybox instances fit,
+  // so short-lived shell commands stay fast; a big one-shot program cannot
+  // leave tens of megabytes behind forever.
+  const MAX_POOLED_BYTES = 150 * 1024 * 1024;
+  let pooledBytes = 0;
+  function dropPool(moduleRec) {
+    const pool = instancePools.get(moduleRec);
+    if (!pool) return;
+    for (const rec of pool) pooledBytes -= rec.memory.buffer.byteLength;
+    instancePools.delete(moduleRec);
+  }
   function makeProcProxy(p) {
     const box = { proc: p };
     const proxy = new Proxy({}, {
@@ -1964,9 +2128,14 @@ function create(host, options) {
     return { exports, memory, box };
   }
   function acquireForkInstance(p, moduleRec, procArg) {
+    // Only modules that actually fork can use the pool: exec always builds a
+    // fresh instance (a new program needs zeroed linear memory), so pooling a
+    // one-shot program like sqlite3 only kept 75 MB per instance forever.
+    moduleRec.forkable = true;
     const pool = instancePools.get(moduleRec);
     if (pool && pool.length) {
       const rec = pool.pop();
+      pooledBytes -= rec.memory.buffer.byteLength;
       rec.box.proc = procArg || p;
       return rec;
     }
@@ -1976,9 +2145,13 @@ function create(host, options) {
     const rt = p && p.rt;
     if (!rt || !rt.exp || !rt.memory || rt.instanceReleased) return;
     rt.instanceReleased = true;
+    if (!p.moduleRec || !p.moduleRec.forkable) return;
     const pool = instancePools.get(p.moduleRec);
     if (pool && pool.length >= MAX_POOLED_INSTANCES) return;
+    const bytes = rt.memory.buffer.byteLength;
+    if (pooledBytes + bytes > MAX_POOLED_BYTES) return;
     const rec = { exports: rt.exp, memory: rt.memory, box: p.procBox || rt.procBox };
+    pooledBytes += bytes;
     if (pool) pool.push(rec); else instancePools.set(p.moduleRec, [rec]);
   }
   function loadProgramModule(filePath, bytesOpt) {
@@ -1986,6 +2159,10 @@ function create(host, options) {
     if (!bytesOpt) {
       try { real = hcall(currentProc, 'realpath', filePath); } catch (e) { if (e === HOST_SUSPEND) throw e; if (e === HOST_SUSPEND) throw e; real = filePath; }
     }
+    // The program named "busybox" is the very module the shell was started
+    // from: share its compiled WebAssembly.Module instead of compiling the
+    // same 7 MB bytes a second time under another key.
+    if (bytesOpt && bytesOpt === options.rootBytes) return rootModule;
     const key = bytesOpt ? (String(filePath) + ':' + bytesOpt.length) : real;
     if (progCache.has(key)) return progCache.get(key);
     const bytes = bytesOpt
@@ -2183,22 +2360,35 @@ function create(host, options) {
   function materializeElfModule(resolvedPath) {
     if (typeof H.materializeElf !== 'function') return null;
     const abs = path.resolve(resolvedPath);
-    const bytes = hcall(currentProc, 'materializeElf', abs, path.resolve((currentProc && currentProc.cwd) || '/'));
-    if (!bytes) return null;
-    let hit = elfCache.get(abs);
-    if (!hit || hit.bytes !== bytes) {
-      if (hit) instancePools.delete(hit.rec);
-      const own = Bytes.from(bytes);
-      hit = { bytes, rec: { bytes: own, meta: readMeta(own), module: new WebAssembly.Module(own), name: abs } };
+    try {
+      const cwd = path.resolve((currentProc && currentProc.cwd) || '/');
+      const bytes = hcall(currentProc, 'materializeElf', abs, cwd);
+      if (!bytes) return null;
+      let hit = elfCache.get(abs);
+      if (!hit || hit.bytes !== bytes) {
+        if (hit) dropPool(hit.rec);
+        const own = Bytes.from(bytes);
+        hit = { bytes, rec: { bytes: own, meta: readMeta(own), module: new WebAssembly.Module(own), name: abs } };
+      }
+      elfCache.delete(abs);
+      elfCache.set(abs, hit);
+      if (elfCache.size > MAX_ELF_MODULES) {
+        const [oldest, old] = elfCache.entries().next().value;
+        elfCache.delete(oldest);
+        dropPool(old.rec);
+      }
+      return hit.rec;
+    } catch (e) {
+      if (e === HOST_SUSPEND) throw e;
+      if (e instanceof ExitError) throw e;
+      // A file that looks like an ELF, but there is no materializer or it
+      // failed.  Do not let the shell fall back to "m: applet not found":
+      // say why and exit with 126 (the shell's "cannot execute" code).
+      const msg = String((e && e.message) || e || 'materializer failed').trim();
+      const lines = msg.split(/\r?\n/);
+      writeStderr((lines[lines.length - 1] || 'materializer failed') + '\n');
+      throw new ExitError(126);
     }
-    elfCache.delete(abs);
-    elfCache.set(abs, hit);
-    if (elfCache.size > MAX_ELF_MODULES) {
-      const [oldest, old] = elfCache.entries().next().value;
-      elfCache.delete(oldest);
-      instancePools.delete(old.rec);
-    }
-    return hit.rec;
   }
   function startExec(p, file, argv, envMap) {
     const sp = searchPath(p, file, envMap);
@@ -2232,14 +2422,7 @@ function create(host, options) {
         }
       }
     }
-    let elfRec = null;
-    try { elfRec = sp.virtual ? null : materializeElfModule(sp.path); } catch (e) { if (e === HOST_SUSPEND) throw e;
-      // an ELF that is not a program for this machine; ENOEXEC would make the
-      // shell read it as a script
-      writeStderr(`${sp.path}: ${(e && e.message) || e}\n`);
-      setErrno(22);
-      return -1;
-    }
+    const elfRec = sp.virtual ? null : materializeElfModule(sp.path);
     const mrec = elfRec || findExecModule(p, sp.path);
     if (!mrec) { setErrno(8); return -1; }
     p.pending = {
@@ -2259,7 +2442,8 @@ function create(host, options) {
       : { handler: 0n, mask: 0n, flags: 0 };
     if (act.handler === 1n) return;
     if (act.handler > 1n) {
-      if (target.pending && target.pending.kind === 'host' && !target.pending.settled)
+      if (target.pending && ((target.pending.kind === 'host' && !target.pending.settled) ||
+          target.pending.kind === 'lock'))
         target.pending.interrupted = true;
       target.rt.sigPending |= sigBit(s);
       if (target.status === 'blocked' || target.status === 'ready') target.status = 'ready';
@@ -2541,6 +2725,12 @@ function create(host, options) {
     // MessageChannel in the host; the core never uses setTimeout).
     yieldToHost: (typeof H.yield === 'function')
       ? () => Promise.resolve(H.yield()) : undefined,
+    // Optional cheap hook for long pure-compute loops with --yield-loops:
+    // the scheduler calls it only after pauseYieldMs of continuous quantum
+    // pauses (not on every loop).  Returning false stops the run.
+    pauseYieldMs: H.pauseYieldMs,
+    onPauseYield: (typeof H.onPauseYield === 'function')
+      ? (sc, info) => H.onPauseYield(sc, info) : undefined,
     // Called by the scheduler only when every process is blocked.  In real
     // time (the default) it waits for the nearest timer through the host's
     // sleep (setTimeout in node, so other events, Ctrl-C and promises run);
@@ -2588,6 +2778,7 @@ function create(host, options) {
       });
     },
     closeAllFds: (p) => {
+      releaseAllLocks(p.pid);
       if (p.pending && p.pending.kind === 'host' && !p.pending.settled) {
         if (p.pending.cancel) { try { p.pending.cancel(); } catch (e) {} }
         p.pending = null;

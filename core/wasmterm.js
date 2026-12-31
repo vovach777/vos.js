@@ -94,7 +94,9 @@ class Terminal {
   _emit(bytes, fd) {
     if (!bytes.length) return;
     if (this.onOutput) {
-      this.onOutput(bytes, fd || 1);
+      // The result may be a Promise (the host is applying backpressure):
+      // return it so the program's write can suspend until output is accepted.
+      return this.onOutput(bytes, fd || 1);
     } else {
       for (let i = 0; i < bytes.length; i++) this._out.push(bytes[i]);
     }
@@ -106,8 +108,8 @@ class Terminal {
     return b;
   }
 
-  // Output written by the program to the tty (and echo): OPOST/ONLCR.
-  outputBytes(bytes, fd) {
+  // OPOST/ONLCR byte transformation, without emitting.
+  encodeOutput(bytes) {
     if ((this.oflag & OPOST) && (this.oflag & ONLCR)) {
       const out = new Uint8Array(bytes.length * 2);
       let n = 0;
@@ -116,10 +118,14 @@ class Terminal {
         if (b === 10) { out[n++] = 13; out[n++] = 10; }
         else out[n++] = b;
       }
-      this._emit(out.subarray(0, n), fd);
-    } else {
-      this._emit(Uint8Array.from(bytes), fd);
+      return out.subarray(0, n);
     }
+    return Uint8Array.from(bytes);
+  }
+
+  // Output written by the program to the tty (and echo): OPOST/ONLCR.
+  outputBytes(bytes, fd) {
+    return this._emit(this.encodeOutput(bytes), fd);
   }
 
   _echoByte(b) {

@@ -80,7 +80,7 @@ tcc пишет обычный исполняемый файл ELF, только 
 Сам перевод с `-O1` длится примерно как в JS: для hello 50 мс против 65, для tcc 237 против 261 (node 22, повторно).
 
 Функция с `setjmp`, массивом переменной длины или `alloca` остаётся как была. Программа с `-O1` сохраняет кадры, когда вызов
-возвращается приостановленным, а не до него, поэтому ядру нужна правка `programs/wasmcore-unwind.patch`.
+возвращается приостановленным, а не до него, поэтому ядру нужна правка, она в `programs/wasmcore.patch`.
 
 Оптимизатор (`programs/wasmmat/wasmopt.h`) перенесён с `tools/wasmopt.py` из tinycc и сверен с ним байт в байт.
 Совпали BusyBox, tcc, сам `wasmmat.c`, 128 программ из тестов tcc и 82 случайные, в четырёх режимах каждая.
@@ -166,7 +166,7 @@ clang. Синус и прочая математика взяты из musl, а 
 | `src/memfs.js` | файловая система в памяти: inode, жёсткие и символьные ссылки, `/dev/null`, `/dev/zero`, `/dev/tty` |
 | `src/vwpk.js` | читает пакет `.vwpk` из `vos-packages`: это zip |
 | `src/wasmmat.js`, `src/wasmmat-wasm.js` | два преобразователя ELF в wasm: на JS и запуск того, что в `bin/wasmmat.wasm` |
-| `core/` | ядро из tinycc с правками `programs/wasmcore-exec.patch` и `wasmcore-unwind.patch`; два файла обёрнуты в функцию |
+| `core/` | ядро из tinycc с правкой `programs/wasmcore.patch` (коммит 95c9b21 ветки `wasm-merge`, в tinycc его пока нет); два файла обёрнуты в функцию |
 | `bin/` | `busybox.wasm` и список команд, `tcc.wasm`, заголовки и библиотека C для него, `wasmmat.wasm` |
 | `programs/` | правки, настройка и порт BusyBox; `wasmmat`; сборка `tcc`; правки tinycc, которых ещё нет в его ветке |
 | `programs/python/` | CPython: настройка, правка, заголовки и порт; `clang/` связывает код clang с ядром, `ffi/` нужна модулю `ctypes`, `lib/` модули для машины без сети |

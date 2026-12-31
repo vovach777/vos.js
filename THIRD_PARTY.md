@@ -11,7 +11,7 @@
 | `python3.vwpk` в `vos-packages` | из musl 1.2.6: математика и строки `wchar_t`; zlib 1.3.1; библиотека C из tinycc | MIT; zlib; LGPL-2.1 | адреса и суммы в `tools/build_python.sh`, `programs/wasm-libc-stdio.patch`, `programs/wasm-libc-heap.patch`, `programs/wasm-libc-bins.patch` |
 | `python3.vwpk` в `vos-packages` | bzip2 1.0.8 | своя, вроде BSD, `licenses/bzip2.txt` | https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz |
 | `python3.vwpk` в `vos-packages` | SQLite 3.52.0 | общественное достояние | https://sqlite.org/2026/sqlite-amalgamation-3520000.zip; правка `programs/python/sqlite.diff` |
-| `core/` | ядро: `tools/wasmcore.js`, `wasmproc.js`, `wasmterm.js` из tinycc | лицензия репозитория tinycc, LGPL-2.1 | там же, и `programs/wasmcore-exec.patch` |
+| `core/` | ядро: `tools/wasmcore.js`, `wasmproc.js`, `wasmterm.js` из tinycc | лицензия репозитория tinycc, LGPL-2.1 | там же, и `programs/wasmcore.patch` |
 | `vendor/xterm/` | `@xterm/xterm` 6.0.0 и `@xterm/addon-fit` 0.11.0 | MIT, `vendor/xterm/LICENSE`, `LICENSE.addon-fit` | https://github.com/xtermjs/xterm.js |
 
 Суммы SHA-256 архивов BusyBox и musl записаны в `tools/build.sh`. Тексты лицензий: папка `licenses`; для `python3` ещё и `licenses/python3` в `vos-packages`.
