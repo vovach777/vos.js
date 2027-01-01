@@ -34,7 +34,7 @@ let maxOut = DEFAULT_MAX_OUT;
 let store = null, storeName = '';
 let lastSavedRevision = null, lastSavedData = null;
 let templateSnap = null, storeBaseSnap = null, storeRecordRev = null, pendingMerged = false;
-let pendingConflicts = [], pendingCopies = [];
+let pendingConflicts = [], pendingCopies = [], pendingPulledConflicts = [];
 const OUT_FLUSH_MS = 100;
 
 function stateRevisionNow() {
@@ -64,6 +64,9 @@ function fileSnapshot(f) {
     } else if (e.type === 'symlink') {
       map.set(p, { type: 'symlink', mode: mode, target: String(e.target) });
     } else if (e.type === 'file') {
+      // Снимок держит ссылку на data живого файла: следующая запись
+      // должна сделать приватную копию, иначе снимок изменится вместе с ним.
+      e._shared = true;
       const first = byObj.get(e);
       if (first !== undefined) {
         map.set(p, { type: 'file', mode: mode, data: e.data || new Uint8Array(0), link: first });
@@ -153,7 +156,8 @@ function snapshotFromTar(bytes, template) {
     if (e.type === '5') map.set(p, { type: 'dir', mode: mode });
     else if (e.type === '2') map.set(p, { type: 'symlink', mode: mode, target: String(e.linkname || '') });
     else if (e.type === '0' || e.type === '7') {
-      map.set(p, { type: 'file', mode: mode, data: Uint8Array.from(e.data || []) });
+      // parseTar уже отдаёт свой Uint8Array: второй копии байтов не нужно.
+      map.set(p, { type: 'file', mode: mode, data: e.data || new Uint8Array(0) });
     } else if (e.type === '1') {
       links.push({ path: p, mode: mode, target: '/' + String(e.linkname || '').replace(/^\/+/, '') });
     }
@@ -328,6 +332,9 @@ async function syncFromStore() {
   const ours = fileSnapshot();
   const base = storeBaseSnap || cloneSnapshot(theirs);
   const mr = mergeSnapshots(base, ours, theirs);
+  for (const p of mr.merged.keys()) {
+    if (!ours.has(p) && isConflictFile(p)) pendingPulledConflicts.push(p);
+  }
   applySnapshot(ours, mr.merged);
   storeRecordRev = rec.rev;
   storeBaseSnap = cloneSnapshot(theirs);
@@ -345,29 +352,49 @@ function queueConflicts(mr) {
   if (mr.copies && mr.copies.length) pendingCopies.push.apply(pendingCopies, mr.copies);
 }
 
+function isConflictFile(p) {
+  const b = String(p).slice(String(p).lastIndexOf('/') + 1);
+  return /\.conflict(?:-\d+)?$/.test(b);
+}
+
+function shortPath(p) {
+  const s = String(p);
+  if (s === HOME) return '.';
+  return s.startsWith(HOME + '/') ? s.slice(HOME.length + 1) : s.replace(/^\/+/, '');
+}
+
 // Отдать имена конфликтов, найденных при подтягивании из хранилища, в ответе
 // той операции, которая это подтягивание вызвала (cmd/write/read/ls/save...).
+// Сюда же попадают уже готовые *.conflict, пришедшие из другой вкладки: её
+// конфликт — это тоже появившийся при подтягивании файл.
 function attachPendingConflicts(r) {
-  if (!pendingConflicts.length && !pendingCopies.length) return r;
-  const mr = { conflicts: pendingConflicts, copies: pendingCopies };
-  pendingConflicts = []; pendingCopies = [];
-  r.conflicts = (r.conflicts || []).concat(mr.conflicts);
-  r.conflictCopies = (r.conflictCopies || []).concat(mr.copies);
-  const names = conflictNames(mr);
-  r.conflictFiles = [...new Set((r.conflictFiles || []).concat(names))];
-  r.merged = true;
+  const hasPending = pendingMerged || pendingConflicts.length ||
+    pendingCopies.length || pendingPulledConflicts.length;
+  if (hasPending) {
+    r.merged = true;
+    pendingMerged = false;
+    if (pendingConflicts.length || pendingCopies.length) {
+      const mr = { conflicts: pendingConflicts, copies: pendingCopies };
+      pendingConflicts = []; pendingCopies = [];
+      r.conflicts = (r.conflicts || []).concat(mr.conflicts);
+      r.conflictCopies = (r.conflictCopies || []).concat(mr.copies);
+      const names = conflictNames(mr);
+      r.conflictFiles = [...new Set((r.conflictFiles || []).concat(names))];
+    }
+    if (pendingPulledConflicts.length) {
+      const names = pendingPulledConflicts.map(shortPath);
+      pendingPulledConflicts = [];
+      r.conflictFiles = [...new Set((r.conflictFiles || []).concat(names))];
+    }
+  }
+  if (r.merged === undefined) r.merged = false;
   return r;
 }
 
 function conflictNames(mr) {
   const out = [];
-  const short = (p) => {
-    const s = String(p);
-    if (s === HOME) return '.';
-    return s.startsWith(HOME + '/') ? s.slice(HOME.length + 1) : s.replace(/^\/+/, '');
-  };
-  for (const p of mr.conflicts) out.push(short(p));
-  for (const c of mr.copies) out.push(short(c.copy));
+  for (const p of mr.conflicts) out.push(shortPath(p));
+  for (const c of mr.copies) out.push(shortPath(c.copy));
   return out;
 }
 
@@ -382,6 +409,10 @@ async function saveStoreSession(includeData, force) {
       return { saved: false, unchanged: true, merged: false };
     }
   }
+  // От какого своего состояния считаем каждую попытку слияния.  После
+  // ECONFLICT неудачное вливание откатывается: иначе имя.conflict из первой
+  // попытки попадёт в «свои» файлы и повторится как имя.conflict-2.
+  const oursOrig = fileSnapshot();
   for (let attempt = 0; attempt < 32; attempt++) {
     const rec = await store.getRecord(storeName);
     const theirs = rec ? snapshotFromTar(rec.data, templateSnap)
@@ -412,6 +443,10 @@ async function saveStoreSession(includeData, force) {
         conflictFiles: conflictNames(mr)
       };
     } catch (e) {
+      // Любая неудача записи откатывает влитое слияние к своему состоянию до
+      // попытки: иначе чужой вариант останется в своих файлах при прежнем
+      // общем предке, и следующее сохранение примет его за нашу правку.
+      applySnapshot(fileSnapshot(), oursOrig);
       if (e && e.code === 'ECONFLICT' && attempt < 31) continue;
       throw e;
     }
@@ -604,6 +639,7 @@ async function boot(m) {
   store = null; storeName = ''; lastSavedRevision = null; lastSavedData = null;
   templateSnap = fileSnapshot();
   storeBaseSnap = null; storeRecordRev = null; pendingMerged = false;
+  pendingConflicts = []; pendingCopies = []; pendingPulledConflicts = [];
   let storeLoaded = false;
   if (m.store !== undefined && m.store !== null && String(m.store) !== '') {
     if (!globalThis.VosStore) throw new Error('нет VosStore (store_idb.js)');
@@ -1008,6 +1044,7 @@ self.onmessage = async (e) => {
         try {
           const sr = await saveStoreSession(true, false);
           r = { data: sr.data, unchanged: !!sr.unchanged };
+          if (sr.merged !== undefined) r.merged = !!sr.merged;
           if (sr.conflicts) r.conflicts = sr.conflicts;
           if (sr.conflictCopies && sr.conflictCopies.length) r.conflictCopies = sr.conflictCopies;
           if (sr.conflictFiles && sr.conflictFiles.length) r.conflictFiles = sr.conflictFiles;

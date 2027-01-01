@@ -42,7 +42,7 @@
       let ne = seen.get(e);
       if (!ne) {
         ne = Object.assign({}, e);
-        if (e.data) ne.data = Uint8Array.from(e.data);
+        if (e.data) { ne.data = e.data; ne._shared = true; }
         seen.set(e, ne);
       }
       fs.entries.set(p, ne);
@@ -69,7 +69,10 @@
   function randBytes(n) {
     const b = new Uint8Array(n);
     if (typeof crypto !== 'undefined' && crypto && typeof crypto.getRandomValues === 'function') {
-      crypto.getRandomValues(b);
+      // Web Crypto разрешает не больше 65536 байт за вызов getRandomValues;
+      // большие запросы (os.urandom, /dev/urandom) заполняем порциями.
+      for (let off = 0; off < n; off += 65536)
+        crypto.getRandomValues(b.subarray(off, Math.min(off + 65536, n)));
     } else {
       for (let i = 0; i < n; i++) b[i] = Math.floor(Math.random() * 256);
     }
@@ -595,11 +598,7 @@
         const start = (o.flags & 0o2000) ? e.data.length
           : ((pos === undefined || pos === null) ? o.pos : Number(pos));
         const need = start + len;
-        if (need > e.data.length) {
-          const nd = new Uint8Array(need);
-          nd.set(e.data);
-          e.data = nd;
-        }
+        fs.setLength(e, Math.max(e.data.length, need));
         for (let i = 0; i < len; i++) e.data[start + i] = buf[off + i];
         if (pos === undefined || pos === null) o.pos = start + len;
         e.mtimeMs = Date.now();
@@ -659,13 +658,18 @@
           } else if (excl && create) throw err('EEXIST');
           if (e.type === 'dir') throw err('EISDIR');
           if (e.type === 'symlink') throw err('ELOOP');
-          if (trunc && ((flags & 3) !== 0)) { e.data = new Uint8Array(0); e.mtimeMs = Date.now(); fs.touch(p); }
+          if (trunc && ((flags & 3) !== 0)) { e.data = new Uint8Array(0); e._shared = false; e.mtimeMs = Date.now(); fs.touch(p); }
           return alloc({ kind: 'file', path: p, entry: e, pos: 0, flags: flags || 0 });
         },
         close(fd) {
           if (fd === 0 || fd === 1 || fd === 2) return 0;
-          if (!fds.has(fd)) throw err('EBADF');
+          const o = fds.get(fd);
+          if (!o) throw err('EBADF');
           fds.delete(fd);
+          if (o.kind === 'file') {
+            const e = o.entry || (o.path && fs.entries.get(o.path));
+            if (e && e.type === 'file') fs.trim(e);
+          }
           return 0;
         },
         read: readFd,
@@ -693,9 +697,9 @@
           const o = getFd(fd);
           if (o.kind !== 'file') throw err('EINVAL');
           const e = fileEntry(o);
-          const nd = new Uint8Array(Number(n));
-          nd.set(e.data.subarray(0, Math.min(e.data.length, nd.length)));
-          e.data = nd;
+          const size = Number(n);
+          if (!Number.isFinite(size) || size < 0) throw err('EINVAL');
+          fs.setLength(e, size);
           fs.touch(o.path);
           return 0;
         },

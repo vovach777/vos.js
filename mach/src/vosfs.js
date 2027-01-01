@@ -20,6 +20,15 @@
     return T.encode(String(v));
   }
   function utf8(s) { return T.encode(String(s)); }
+  // Запас под данные файла растёт в разы (не на каждый кусок), но снаружи
+  // видна только логическая длина: e.data — view длины файла, а его buffer
+  // может быть больше.  Чужой снимок помечает запись _shared, и первая же
+  // запись делает приватную копию, чтобы не портить снимок.
+  function growCapacity(cur, need) {
+    let cap = cur > 0 ? cur : Math.max(need, 64);
+    if (cap < need) while (cap < need) cap *= 2;
+    return cap;
+  }
   function str(b) { return D.decode(b); }
   function concat(parts) {
     let n = 0;
@@ -141,9 +150,50 @@
       this.mkdirp(dirname(p));
       const e = this.add(p, {
         type: 'file', mode: S_IFREG | ((mode === undefined ? 0o644 : mode) & 0o7777),
-        data: Uint8Array.from(toBytes(data))
+        data: Uint8Array.from(toBytes(data)), _shared: false
       });
       return e;
+    }
+    // Сделать буфер e.data достаточно большим для need байт, сохранив
+    // логическую длину.  Если буфер помечен общим со снимком, копировать.
+    ensureCapacity(e, need) {
+      const old = e.data || new Uint8Array(0);
+      const len = old.length;
+      const cap = old.buffer ? old.buffer.byteLength : len;
+      if (!e._shared && need <= cap) return;
+      const newCap = need > len ? growCapacity(e._shared ? len : cap, need)
+        : (e._shared ? len : cap);
+      if (!e._shared && newCap === cap) return;
+      const buf = new Uint8Array(newCap);
+      buf.set(old);
+      e.data = new Uint8Array(buf.buffer, 0, len);
+      e._shared = false;
+    }
+    // Единое правило изменения логической длины файла: при росте новый
+    // хвост обнуляется (в запасе буфера могли остаться старые байты), при
+    // той же длине запись всё равно получит приватный буфер, если он общий
+    // со снимком.  Через этот метод идут и write, и ftruncate.
+    setLength(e, size) {
+      const oldLen = e.data ? e.data.length : 0;
+      if (size > oldLen) {
+        this.ensureCapacity(e, size);
+        e.data = new Uint8Array(e.data.buffer, 0, size);
+        e.data.fill(0, oldLen, size);
+      } else if (size < oldLen) {
+        e.data = new Uint8Array(e.data.buffer, 0, size);
+      } else {
+        this.ensureCapacity(e, size);
+      }
+    }
+    // После закрытия файла не держать запас памяти: оставить ровно длину.
+    trim(e) {
+      if (!e || e.type !== 'file' || !e.data) return;
+      if (e.data.buffer && e.data.buffer.byteLength > e.data.length) {
+        const exact = new Uint8Array(e.data.length);
+        exact.set(e.data);
+        e.data = exact;
+        e._shared = false;
+      }
     }
     // --- path resolution -------------------------------------------------
     resolve(p, depth) {
@@ -327,6 +377,7 @@
       const m = new Map();
       for (const [p, e] of this.entries) {
         if (e.type === 'chr' || p.startsWith('/proc/')) continue;
+        if (e.type === 'file') e._shared = true;
         m.set(p, [e.mode, e.type === 'file' ? e.data : (e.type === 'symlink' ? e.target : null)]);
       }
       return m;

@@ -3730,6 +3730,15 @@ global.WasmGenTerm = { Terminal, TERMIOS_SIZE };
     return T.encode(String(v));
   }
   function utf8(s) { return T.encode(String(s)); }
+  // Запас под данные файла растёт в разы (не на каждый кусок), но снаружи
+  // видна только логическая длина: e.data — view длины файла, а его buffer
+  // может быть больше.  Чужой снимок помечает запись _shared, и первая же
+  // запись делает приватную копию, чтобы не портить снимок.
+  function growCapacity(cur, need) {
+    let cap = cur > 0 ? cur : Math.max(need, 64);
+    if (cap < need) while (cap < need) cap *= 2;
+    return cap;
+  }
   function str(b) { return D.decode(b); }
   function concat(parts) {
     let n = 0;
@@ -3851,9 +3860,50 @@ global.WasmGenTerm = { Terminal, TERMIOS_SIZE };
       this.mkdirp(dirname(p));
       const e = this.add(p, {
         type: 'file', mode: S_IFREG | ((mode === undefined ? 0o644 : mode) & 0o7777),
-        data: Uint8Array.from(toBytes(data))
+        data: Uint8Array.from(toBytes(data)), _shared: false
       });
       return e;
+    }
+    // Сделать буфер e.data достаточно большим для need байт, сохранив
+    // логическую длину.  Если буфер помечен общим со снимком, копировать.
+    ensureCapacity(e, need) {
+      const old = e.data || new Uint8Array(0);
+      const len = old.length;
+      const cap = old.buffer ? old.buffer.byteLength : len;
+      if (!e._shared && need <= cap) return;
+      const newCap = need > len ? growCapacity(e._shared ? len : cap, need)
+        : (e._shared ? len : cap);
+      if (!e._shared && newCap === cap) return;
+      const buf = new Uint8Array(newCap);
+      buf.set(old);
+      e.data = new Uint8Array(buf.buffer, 0, len);
+      e._shared = false;
+    }
+    // Единое правило изменения логической длины файла: при росте новый
+    // хвост обнуляется (в запасе буфера могли остаться старые байты), при
+    // той же длине запись всё равно получит приватный буфер, если он общий
+    // со снимком.  Через этот метод идут и write, и ftruncate.
+    setLength(e, size) {
+      const oldLen = e.data ? e.data.length : 0;
+      if (size > oldLen) {
+        this.ensureCapacity(e, size);
+        e.data = new Uint8Array(e.data.buffer, 0, size);
+        e.data.fill(0, oldLen, size);
+      } else if (size < oldLen) {
+        e.data = new Uint8Array(e.data.buffer, 0, size);
+      } else {
+        this.ensureCapacity(e, size);
+      }
+    }
+    // После закрытия файла не держать запас памяти: оставить ровно длину.
+    trim(e) {
+      if (!e || e.type !== 'file' || !e.data) return;
+      if (e.data.buffer && e.data.buffer.byteLength > e.data.length) {
+        const exact = new Uint8Array(e.data.length);
+        exact.set(e.data);
+        e.data = exact;
+        e._shared = false;
+      }
     }
     // --- path resolution -------------------------------------------------
     resolve(p, depth) {
@@ -4037,6 +4087,7 @@ global.WasmGenTerm = { Terminal, TERMIOS_SIZE };
       const m = new Map();
       for (const [p, e] of this.entries) {
         if (e.type === 'chr' || p.startsWith('/proc/')) continue;
+        if (e.type === 'file') e._shared = true;
         m.set(p, [e.mode, e.type === 'file' ? e.data : (e.type === 'symlink' ? e.target : null)]);
       }
       return m;
@@ -4402,7 +4453,7 @@ global.WasmGenTerm = { Terminal, TERMIOS_SIZE };
       let ne = seen.get(e);
       if (!ne) {
         ne = Object.assign({}, e);
-        if (e.data) ne.data = Uint8Array.from(e.data);
+        if (e.data) { ne.data = e.data; ne._shared = true; }
         seen.set(e, ne);
       }
       fs.entries.set(p, ne);
@@ -4429,7 +4480,10 @@ global.WasmGenTerm = { Terminal, TERMIOS_SIZE };
   function randBytes(n) {
     const b = new Uint8Array(n);
     if (typeof crypto !== 'undefined' && crypto && typeof crypto.getRandomValues === 'function') {
-      crypto.getRandomValues(b);
+      // Web Crypto разрешает не больше 65536 байт за вызов getRandomValues;
+      // большие запросы (os.urandom, /dev/urandom) заполняем порциями.
+      for (let off = 0; off < n; off += 65536)
+        crypto.getRandomValues(b.subarray(off, Math.min(off + 65536, n)));
     } else {
       for (let i = 0; i < n; i++) b[i] = Math.floor(Math.random() * 256);
     }
@@ -4955,11 +5009,7 @@ global.WasmGenTerm = { Terminal, TERMIOS_SIZE };
         const start = (o.flags & 0o2000) ? e.data.length
           : ((pos === undefined || pos === null) ? o.pos : Number(pos));
         const need = start + len;
-        if (need > e.data.length) {
-          const nd = new Uint8Array(need);
-          nd.set(e.data);
-          e.data = nd;
-        }
+        fs.setLength(e, Math.max(e.data.length, need));
         for (let i = 0; i < len; i++) e.data[start + i] = buf[off + i];
         if (pos === undefined || pos === null) o.pos = start + len;
         e.mtimeMs = Date.now();
@@ -5019,13 +5069,18 @@ global.WasmGenTerm = { Terminal, TERMIOS_SIZE };
           } else if (excl && create) throw err('EEXIST');
           if (e.type === 'dir') throw err('EISDIR');
           if (e.type === 'symlink') throw err('ELOOP');
-          if (trunc && ((flags & 3) !== 0)) { e.data = new Uint8Array(0); e.mtimeMs = Date.now(); fs.touch(p); }
+          if (trunc && ((flags & 3) !== 0)) { e.data = new Uint8Array(0); e._shared = false; e.mtimeMs = Date.now(); fs.touch(p); }
           return alloc({ kind: 'file', path: p, entry: e, pos: 0, flags: flags || 0 });
         },
         close(fd) {
           if (fd === 0 || fd === 1 || fd === 2) return 0;
-          if (!fds.has(fd)) throw err('EBADF');
+          const o = fds.get(fd);
+          if (!o) throw err('EBADF');
           fds.delete(fd);
+          if (o.kind === 'file') {
+            const e = o.entry || (o.path && fs.entries.get(o.path));
+            if (e && e.type === 'file') fs.trim(e);
+          }
           return 0;
         },
         read: readFd,
@@ -5053,9 +5108,9 @@ global.WasmGenTerm = { Terminal, TERMIOS_SIZE };
           const o = getFd(fd);
           if (o.kind !== 'file') throw err('EINVAL');
           const e = fileEntry(o);
-          const nd = new Uint8Array(Number(n));
-          nd.set(e.data.subarray(0, Math.min(e.data.length, nd.length)));
-          e.data = nd;
+          const size = Number(n);
+          if (!Number.isFinite(size) || size < 0) throw err('EINVAL');
+          fs.setLength(e, size);
           fs.touch(o.path);
           return 0;
         },
@@ -5970,7 +6025,7 @@ let maxOut = DEFAULT_MAX_OUT;
 let store = null, storeName = '';
 let lastSavedRevision = null, lastSavedData = null;
 let templateSnap = null, storeBaseSnap = null, storeRecordRev = null, pendingMerged = false;
-let pendingConflicts = [], pendingCopies = [];
+let pendingConflicts = [], pendingCopies = [], pendingPulledConflicts = [];
 const OUT_FLUSH_MS = 100;
 
 function stateRevisionNow() {
@@ -6000,6 +6055,9 @@ function fileSnapshot(f) {
     } else if (e.type === 'symlink') {
       map.set(p, { type: 'symlink', mode: mode, target: String(e.target) });
     } else if (e.type === 'file') {
+      // Снимок держит ссылку на data живого файла: следующая запись
+      // должна сделать приватную копию, иначе снимок изменится вместе с ним.
+      e._shared = true;
       const first = byObj.get(e);
       if (first !== undefined) {
         map.set(p, { type: 'file', mode: mode, data: e.data || new Uint8Array(0), link: first });
@@ -6089,7 +6147,8 @@ function snapshotFromTar(bytes, template) {
     if (e.type === '5') map.set(p, { type: 'dir', mode: mode });
     else if (e.type === '2') map.set(p, { type: 'symlink', mode: mode, target: String(e.linkname || '') });
     else if (e.type === '0' || e.type === '7') {
-      map.set(p, { type: 'file', mode: mode, data: Uint8Array.from(e.data || []) });
+      // parseTar уже отдаёт свой Uint8Array: второй копии байтов не нужно.
+      map.set(p, { type: 'file', mode: mode, data: e.data || new Uint8Array(0) });
     } else if (e.type === '1') {
       links.push({ path: p, mode: mode, target: '/' + String(e.linkname || '').replace(/^\/+/, '') });
     }
@@ -6264,6 +6323,9 @@ async function syncFromStore() {
   const ours = fileSnapshot();
   const base = storeBaseSnap || cloneSnapshot(theirs);
   const mr = mergeSnapshots(base, ours, theirs);
+  for (const p of mr.merged.keys()) {
+    if (!ours.has(p) && isConflictFile(p)) pendingPulledConflicts.push(p);
+  }
   applySnapshot(ours, mr.merged);
   storeRecordRev = rec.rev;
   storeBaseSnap = cloneSnapshot(theirs);
@@ -6281,29 +6343,49 @@ function queueConflicts(mr) {
   if (mr.copies && mr.copies.length) pendingCopies.push.apply(pendingCopies, mr.copies);
 }
 
+function isConflictFile(p) {
+  const b = String(p).slice(String(p).lastIndexOf('/') + 1);
+  return /\.conflict(?:-\d+)?$/.test(b);
+}
+
+function shortPath(p) {
+  const s = String(p);
+  if (s === HOME) return '.';
+  return s.startsWith(HOME + '/') ? s.slice(HOME.length + 1) : s.replace(/^\/+/, '');
+}
+
 // Отдать имена конфликтов, найденных при подтягивании из хранилища, в ответе
 // той операции, которая это подтягивание вызвала (cmd/write/read/ls/save...).
+// Сюда же попадают уже готовые *.conflict, пришедшие из другой вкладки: её
+// конфликт — это тоже появившийся при подтягивании файл.
 function attachPendingConflicts(r) {
-  if (!pendingConflicts.length && !pendingCopies.length) return r;
-  const mr = { conflicts: pendingConflicts, copies: pendingCopies };
-  pendingConflicts = []; pendingCopies = [];
-  r.conflicts = (r.conflicts || []).concat(mr.conflicts);
-  r.conflictCopies = (r.conflictCopies || []).concat(mr.copies);
-  const names = conflictNames(mr);
-  r.conflictFiles = [...new Set((r.conflictFiles || []).concat(names))];
-  r.merged = true;
+  const hasPending = pendingMerged || pendingConflicts.length ||
+    pendingCopies.length || pendingPulledConflicts.length;
+  if (hasPending) {
+    r.merged = true;
+    pendingMerged = false;
+    if (pendingConflicts.length || pendingCopies.length) {
+      const mr = { conflicts: pendingConflicts, copies: pendingCopies };
+      pendingConflicts = []; pendingCopies = [];
+      r.conflicts = (r.conflicts || []).concat(mr.conflicts);
+      r.conflictCopies = (r.conflictCopies || []).concat(mr.copies);
+      const names = conflictNames(mr);
+      r.conflictFiles = [...new Set((r.conflictFiles || []).concat(names))];
+    }
+    if (pendingPulledConflicts.length) {
+      const names = pendingPulledConflicts.map(shortPath);
+      pendingPulledConflicts = [];
+      r.conflictFiles = [...new Set((r.conflictFiles || []).concat(names))];
+    }
+  }
+  if (r.merged === undefined) r.merged = false;
   return r;
 }
 
 function conflictNames(mr) {
   const out = [];
-  const short = (p) => {
-    const s = String(p);
-    if (s === HOME) return '.';
-    return s.startsWith(HOME + '/') ? s.slice(HOME.length + 1) : s.replace(/^\/+/, '');
-  };
-  for (const p of mr.conflicts) out.push(short(p));
-  for (const c of mr.copies) out.push(short(c.copy));
+  for (const p of mr.conflicts) out.push(shortPath(p));
+  for (const c of mr.copies) out.push(shortPath(c.copy));
   return out;
 }
 
@@ -6318,6 +6400,10 @@ async function saveStoreSession(includeData, force) {
       return { saved: false, unchanged: true, merged: false };
     }
   }
+  // От какого своего состояния считаем каждую попытку слияния.  После
+  // ECONFLICT неудачное вливание откатывается: иначе имя.conflict из первой
+  // попытки попадёт в «свои» файлы и повторится как имя.conflict-2.
+  const oursOrig = fileSnapshot();
   for (let attempt = 0; attempt < 32; attempt++) {
     const rec = await store.getRecord(storeName);
     const theirs = rec ? snapshotFromTar(rec.data, templateSnap)
@@ -6348,6 +6434,10 @@ async function saveStoreSession(includeData, force) {
         conflictFiles: conflictNames(mr)
       };
     } catch (e) {
+      // Любая неудача записи откатывает влитое слияние к своему состоянию до
+      // попытки: иначе чужой вариант останется в своих файлах при прежнем
+      // общем предке, и следующее сохранение примет его за нашу правку.
+      applySnapshot(fileSnapshot(), oursOrig);
       if (e && e.code === 'ECONFLICT' && attempt < 31) continue;
       throw e;
     }
@@ -6530,6 +6620,7 @@ async function boot(m) {
   store = null; storeName = ''; lastSavedRevision = null; lastSavedData = null;
   templateSnap = fileSnapshot();
   storeBaseSnap = null; storeRecordRev = null; pendingMerged = false;
+  pendingConflicts = []; pendingCopies = []; pendingPulledConflicts = [];
   let storeLoaded = false;
   if (m.store !== undefined && m.store !== null && String(m.store) !== '') {
     if (!globalThis.VosStore) throw new Error('нет VosStore (store_idb.js)');
@@ -6934,6 +7025,7 @@ self.onmessage = async (e) => {
         try {
           const sr = await saveStoreSession(true, false);
           r = { data: sr.data, unchanged: !!sr.unchanged };
+          if (sr.merged !== undefined) r.merged = !!sr.merged;
           if (sr.conflicts) r.conflicts = sr.conflicts;
           if (sr.conflictCopies && sr.conflictCopies.length) r.conflictCopies = sr.conflictCopies;
           if (sr.conflictFiles && sr.conflictFiles.length) r.conflictFiles = sr.conflictFiles;
