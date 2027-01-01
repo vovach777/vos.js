@@ -1,11 +1,35 @@
 The core at commit 95c9b21 of the branch wasm-merge, which is not in vovach777/tinycc yet: exec of a
 program made by tcc, the scheduler's pauses, POSIX record locks in fcntl, output that waits for the
-terminal, at most 150 MB of memory kept for the next fork.
+terminal, at most 150 MB of memory kept for the next fork.  On top of it ours: a trap of wasm is a
+signal; fork and exec in one call, without a copy of the memory (spawnProcess).
 diff --git a/tools/wasmcore.js b/tools/wasmcore.js
-index bf5c89d..f740d34 100644
+index bf5c89d..0f5269a 100644
 --- a/tools/wasmcore.js
 +++ b/tools/wasmcore.js
-@@ -582,6 +582,86 @@ function create(host, options) {
+@@ -369,6 +369,13 @@ function create(host, options) {
+     }
+     return arr;
+   }
++  function readEnv(ptr) {     // the array of execve; NULL: what the process has
++    if (!Number(ptr)) return new Map(env);
++    return new Map(readPtrArray(ptr).map((s) => {
++      const i = s.indexOf('=');
++      return i < 0 ? [s, ''] : [s.slice(0, i), s.slice(i + 1)];
++    }));
++  }
+   function writeI32(addr, v) {
+     new DataView(memory.buffer).setInt32(Number(addr), v, true);
+   }
+@@ -395,7 +402,7 @@ function create(host, options) {
+     if (eOrCode === HOST_SUSPEND) throw eOrCode;
+     const code = typeof eOrCode === 'number' ? eOrCode : errnoOf(eOrCode);
+     lastErrno = code;
+-    writeI32(errnoAddr, code);
++    if (memory) writeI32(errnoAddr, code);   // none yet between spawn and its exec
+     return -1;
+   }
+ 
+@@ -582,6 +589,86 @@ function create(host, options) {
      if (obj.kind === 'pipe') return pipeStat(obj.pipe.len);
      try { return hcall(currentProc, 'fstat', obj.nodeFd); } catch (e) { if (e === HOST_SUSPEND) throw e; return null; }
    }
@@ -92,7 +116,7 @@ index bf5c89d..f740d34 100644
    function jsStat(kind, p) {
      try {
        if (devFdNumber(p) !== null) {
-@@ -822,6 +902,8 @@ function create(host, options) {
+@@ -822,6 +909,8 @@ function create(host, options) {
          throw new Error('wasm host: no function for signal handler 0x' +
            BigInt.asUintN(64, act.handler).toString(16));
        exp[name](BigInt(s));
@@ -101,7 +125,7 @@ index bf5c89d..f740d34 100644
      } finally {
        signalDeliveryDepth--;
        sigMask = saved;
-@@ -957,6 +1039,7 @@ function create(host, options) {
+@@ -957,6 +1046,7 @@ function create(host, options) {
          if (popenFds.has(f)) { popenFds.delete(f); return 0; }
          const obj = fdTable.get(f);
          if (!obj) { setErrno(9); return -1; }
@@ -109,7 +133,7 @@ index bf5c89d..f740d34 100644
          fdTable.delete(f);
          fdFlags.delete(f);
          dropFdRef(obj);
-@@ -1045,7 +1128,10 @@ function create(host, options) {
+@@ -1045,7 +1135,10 @@ function create(host, options) {
            return BigInt(res.n);
          }
          if (obj.kind === 'file' && isTtyFd(obj.nodeFd)) {
@@ -121,7 +145,7 @@ index bf5c89d..f740d34 100644
            return BigInt(len);
          }
          const r = jsWrite(f, b, 0, len);
-@@ -1225,7 +1311,10 @@ function create(host, options) {
+@@ -1225,7 +1318,10 @@ function create(host, options) {
          const obj = fdTable.get(o);
          if (!obj) { setErrno(9); return -1; }
          const old = fdTable.get(n);
@@ -133,7 +157,22 @@ index bf5c89d..f740d34 100644
          obj.refs++;
          fdTable.set(n, obj);
          fdFlags.delete(n);
-@@ -1486,7 +1575,8 @@ function create(host, options) {
+@@ -1256,13 +1352,7 @@ function create(host, options) {
+       };
+       case 'execve': return (pPath, argvPtr, envpPtr) => {
+         const argv = readPtrArray(argvPtr);
+-        const envMap = Number(envpPtr)
+-          ? new Map(readPtrArray(envpPtr).map((s) => {
+-              const i = s.indexOf('=');
+-              return i < 0 ? [s, ''] : [s.slice(0, i), s.slice(i + 1)];
+-            }))
+-          : new Map(env);
+-        return startExec(proc, readCStr(pPath), argv, envMap);
++        return startExec(proc, readCStr(pPath), argv, readEnv(envpPtr));
+       };
+       case 'execv': return (pPath, argvPtr) => {
+         return startExec(proc, readCStr(pPath), readPtrArray(argvPtr), new Map(env));
+@@ -1486,7 +1576,8 @@ function create(host, options) {
          const ta = target.rt ? (target.rt.sigActions.get(s) || { handler: 0n, mask: 0n, flags: 0 }) : { handler: 0n, mask: 0n, flags: 0 };
          if (ta.handler === 1n) return 0;
          if (ta.handler > 1n) {
@@ -143,8 +182,11 @@ index bf5c89d..f740d34 100644
              target.pending.interrupted = true;
            target.rt.sigPending |= sigBit(s);
            if (target.status === 'blocked') target.status = 'ready';
-@@ -1805,10 +1895,75 @@ function create(host, options) {
+@@ -1803,12 +1894,78 @@ function create(host, options) {
+           terminal.flush(Number(arg));
+           return 0;
          }
++        if (c === 1785) return spawnProcess(proc, Number(arg));
          if (f < 0 || !fdTable.has(f)) { setErrno(9); return -1; }
          if (c === 5 || c === 6 || c === 7) {   // F_GETLK/F_SETLK/F_SETLKW
 -          if (c === 5 && Number(arg)) {
@@ -180,7 +222,7 @@ index bf5c89d..f740d34 100644
 +          else if (whence === 2) {
 +            const st = statOfFd(f);
 +            base = st ? BigInt(Math.trunc(Number(st.size || 0))) : 0n;
-           }
++          }
 +          let start = base + rawStart;
 +          let end;
 +          if (rawLen === 0n) end = null;
@@ -201,7 +243,7 @@ index bf5c89d..f740d34 100644
 +              dv.setInt16(ptr, 2, true);               // F_UNLCK
 +            }
 +            return 0;
-+          }
+           }
 +          if (ltype !== 2) {
 +            const conflict = findLockConflict(key, proc.pid, ltype, start, end);
 +            if (conflict) {
@@ -222,7 +264,7 @@ index bf5c89d..f740d34 100644
            return 0;
          }
          if (c === 1) return fdFlags.get(f) || 0; // F_GETFD
-@@ -1941,6 +2096,17 @@ function create(host, options) {
+@@ -1941,6 +2098,17 @@ function create(host, options) {
    // scratch), so no state leaks from the previous child.
    const instancePools = new Map();
    const MAX_POOLED_INSTANCES = 2;
@@ -240,7 +282,7 @@ index bf5c89d..f740d34 100644
    function makeProcProxy(p) {
      const box = { proc: p };
      const proxy = new Proxy({}, {
-@@ -1962,9 +2128,14 @@ function create(host, options) {
+@@ -1962,9 +2130,14 @@ function create(host, options) {
      return { exports, memory, box };
    }
    function acquireForkInstance(p, moduleRec, procArg) {
@@ -255,7 +297,7 @@ index bf5c89d..f740d34 100644
        rec.box.proc = procArg || p;
        return rec;
      }
-@@ -1974,9 +2145,13 @@ function create(host, options) {
+@@ -1974,9 +2147,13 @@ function create(host, options) {
      const rt = p && p.rt;
      if (!rt || !rt.exp || !rt.memory || rt.instanceReleased) return;
      rt.instanceReleased = true;
@@ -269,7 +311,7 @@ index bf5c89d..f740d34 100644
      if (pool) pool.push(rec); else instancePools.set(p.moduleRec, [rec]);
    }
    function loadProgramModule(filePath, bytesOpt) {
-@@ -1984,6 +2159,10 @@ function create(host, options) {
+@@ -1984,6 +2161,10 @@ function create(host, options) {
      if (!bytesOpt) {
        try { real = hcall(currentProc, 'realpath', filePath); } catch (e) { if (e === HOST_SUSPEND) throw e; if (e === HOST_SUSPEND) throw e; real = filePath; }
      }
@@ -280,7 +322,7 @@ index bf5c89d..f740d34 100644
      const key = bytesOpt ? (String(filePath) + ':' + bytesOpt.length) : real;
      if (progCache.has(key)) return progCache.get(key);
      const bytes = bytesOpt
-@@ -2003,8 +2182,13 @@ function create(host, options) {
+@@ -2003,8 +2184,13 @@ function create(host, options) {
          throw new Error(`wasm host: import ${imp.cfunc || imp.name} is not supported in the host`);
        }
        const result = imp.result;
@@ -295,7 +337,7 @@ index bf5c89d..f740d34 100644
          if (result === 'void' || result === undefined || result === '') return undefined;
          if (result === 'f64' || result === 'f32' || result === 'double' || result === 'float')
            return Number(r);
-@@ -2115,10 +2299,13 @@ function create(host, options) {
+@@ -2115,10 +2301,13 @@ function create(host, options) {
      if (name.indexOf('/') >= 0) {
        let rp = name;
        if (!path.isAbsolute(rp)) rp = path.resolve(p.cwd || '/', rp);
@@ -311,7 +353,7 @@ index bf5c89d..f740d34 100644
        }
        if (isDir(st)) { setErrno(13); return { error: 13 }; }
        if ((st.mode & 0o111) === 0) return { error: 13 };
-@@ -2164,18 +2351,43 @@ function create(host, options) {
+@@ -2164,18 +2353,43 @@ function create(host, options) {
        return p.moduleRec;
      return null;
    }
@@ -359,7 +401,97 @@ index bf5c89d..f740d34 100644
      }
    }
    function startExec(p, file, argv, envMap) {
-@@ -2230,7 +2442,8 @@ function create(host, options) {
+@@ -2220,6 +2434,89 @@ function create(host, options) {
+     p.suspend('execing');
+     return 0;
+   }
++  // fork and exec in one call: fcntl(-1, 1785, struct *), -1 in a core that does
++  // not have it.  The parent's memory is neither copied nor unwound: the child is
++  // a process without an instance, it takes its descriptors at once and does the
++  // rest on its first turn (runSpawn), where a program that has to be fetched may
++  // keep it waiting.  The struct, 8 bytes for each field:
++  //    0 files: char *[], the names to try one after another, NULL at the end
++  //    8 argv, 16 envp (NULL: the environment that the core knows), 24 cwd or NULL
++  //   32 int (*fds)[2], 40 their number: { from, to } puts the parent's `from` under
++  //      `to`, { from, -1 } closes it.  `from` is always the parent's number, so no
++  //      order can spoil it; of two with one `to` the later wins.  `to` loses CLOEXEC
++  //   48 flags, 1: close the others from 3 up, but for err_fd
++  //   56 umask or -1, 64 process group (0: a new one) or -1
++  //   72 signals that are not ignored any more, a bit for each
++  //   80 err_fd, 88 char *[3]: what to write there when a descriptor, cwd or exec
++  //      fails, with %x for errno.  The child then exits with 255.  exec closes
++  //      err_fd by its CLOEXEC, so an empty end of file says that it worked
++  function spawnProcess(p, ptr) {
++    const dv = new DataView(memory.buffer);
++    const num = (at) => Number(dv.getBigInt64(ptr + at, true));
++    const errFd = num(80), texts = num(88), closeOthers = !!(num(48) & 1), mask = num(56), group = num(64);
++    const files = new Map(), flags = new Map();
++    for (const [fd, obj] of fdTable) {
++      if (popenFds.has(fd) || (closeOthers && fd > 2 && fd !== errFd)) continue;
++      files.set(fd, obj);
++      if (fdFlags.has(fd)) flags.set(fd, fdFlags.get(fd));
++    }
++    let bad = 0;
++    for (let i = 0, at = num(32); i < num(40); i++, at += 8) {
++      const from = dv.getInt32(at, true), to = dv.getInt32(at + 4, true);
++      if (!fdTable.has(from)) { bad = 9; continue; }
++      if (to < 0) files.delete(from); else files.set(to, fdTable.get(from));
++      flags.delete(to < 0 ? from : to);
++    }
++    for (const obj of files.values()) obj.refs++;
++    const ignored = new Map();
++    for (const [sig, act] of sigActions)
++      if (act.handler === 1n && !(BigInt(num(72)) & sigBit(sig))) ignored.set(sig, act);
++    const child = new Process(sched, sched.allocatePid(), p.pid, p.moduleRec);
++    child.parent = p;
++    child.pgid = group < 0 ? (p.pgid || p.pid) : (group || child.pid);
++    child.cwd = cwd;
++    child.spawn = {
++      files: readPtrArray(num(0)), argv: readPtrArray(num(8)), env: readEnv(num(16)),
++      cwd: num(24) ? readCStr(num(24)) : null, bad, errno: 0, errFd,
++      texts: [0, 8, 16].map((at) => readCStr(dv.getBigUint64(texts + at, true)))
++    };
++    child.rt = {
++      meta, memory: null, exp: null, scratchBase: 0, scratchOff: 0, errnoAddr: 0, lastErrno: 0, ctimePtr: 0,
++      fdFlags: flags, mmapMaps: new Map(), dirState: new Map(), fdTable: files,
++      popenFds: new Map(), nextPopenFd: 1000,
++      sigActions: ignored, nodeSigHandlers: new Map(), sigMask: 0n, sigPending: 0n,
++      sjLive: new Set(), sjLast: 0, atexitFns: [], strerrorCache: new Map(), envPtrs: new Map(),
++      procUmask: mask < 0 ? procUmask : mask & 0o777, cwd, env: new Map(), addrToName: null
++    };
++    sched.addChild(child);
++    return child.pid;
++  }
++  // The child of spawnProcess before its program.  After a host call that was not
++  // ready it comes here again: what is done already is taken out of s.
++  function runSpawn(p) {
++    const s = p.spawn;
++    const fail = (code, text) => {
++      const obj = pipeFd(s.errFd);
++      if (obj) obj.pipe.write(Bytes.from(text.replace('%x', code.toString(16))));
++      sched.finish(p, 255, 0);
++    };
++    if (s.bad) return fail(s.bad, s.texts[0]);
++    if (s.cwd !== null) {
++      const rp = resolvePath(s.cwd);
++      let st;
++      try { st = hcall(p, 'stat', rp); } catch (e) { if (e === HOST_SUSPEND) throw e; return fail(errnoOf(e), s.texts[1]); }
++      if (!isDir(st)) return fail(20, s.texts[1]);
++      cwd = p.cwd = rp;
++      s.cwd = null;
++    }
++    while (s.files.length) {
++      if (startExec(p, s.files[0], s.argv, s.env) === 0) { p.spawn = null; return; }
++      s.files.shift();
++      // the first error is told; that there is no such file, only when there is no other
++      if (!s.errno || s.errno === 2 || s.errno === 20) s.errno = lastErrno;
++    }
++    fail(s.errno || 2, s.texts[2]);
++  }
+   // Send a signal to a wasm process from the host (Ctrl-C).  A handler gets a
+   // pending bit and runs when its runtime is loaded again; the default
+   // disposition terminates the process (the same rules as kill(2) above).
+@@ -2230,7 +2527,8 @@ function create(host, options) {
        : { handler: 0n, mask: 0n, flags: 0 };
      if (act.handler === 1n) return;
      if (act.handler > 1n) {
@@ -369,7 +501,7 @@ index bf5c89d..f740d34 100644
          target.pending.interrupted = true;
        target.rt.sigPending |= sigBit(s);
        if (target.status === 'blocked' || target.status === 'ready') target.status = 'ready';
-@@ -2407,6 +2620,7 @@ function create(host, options) {
+@@ -2407,6 +2705,7 @@ function create(host, options) {
        procBox: made.box, instanceReleased: false
      };
      child.fresh = false;
@@ -377,7 +509,7 @@ index bf5c89d..f740d34 100644
      child.resuming = true;
      child.pending = { kind: 'fork', role: 'child' };
      child.status = 'ready';
-@@ -2444,9 +2658,24 @@ function create(host, options) {
+@@ -2444,14 +2743,30 @@ function create(host, options) {
        }
      }
      p.fresh = true;
@@ -402,7 +534,13 @@ index bf5c89d..f740d34 100644
    function runProcess(p) {
      currentProc = p;
      loadRuntime(p);
-@@ -2477,10 +2706,13 @@ function create(host, options) {
+     p.resuming = false;
+     try {
++      if (p.spawn) return runSpawn(p);
+       // deliver signals received while this process was blocked
+       if (!p.fresh && sigPending !== 0n) {
+         if (meta.copy_stack && exp.__cs_suspend) exp.__cs_suspend.value = 0n;
+@@ -2477,10 +2792,13 @@ function create(host, options) {
          }
          const entry = meta.entry;
          if (!exp[entry]) throw new Error(`entry ${entry} is not exported`);
@@ -417,7 +555,7 @@ index bf5c89d..f740d34 100644
        const code = r === undefined ? 0 : Number(BigInt.asIntN(64, BigInt(r))) & 0xff;
        sched.finish(p, code, 0);
      } catch (e) {
-@@ -2490,8 +2722,11 @@ function create(host, options) {
+@@ -2490,8 +2808,11 @@ function create(host, options) {
        if (e instanceof ExitError) sched.finish(p, e.code, 0);
        else if (e instanceof TerminateError) sched.finish(p, 0, e.signal);
        else {
@@ -431,7 +569,7 @@ index bf5c89d..f740d34 100644
        }
      } finally {
        saveRuntime(p);
-@@ -2507,6 +2742,12 @@ function create(host, options) {
+@@ -2507,6 +2828,12 @@ function create(host, options) {
      // MessageChannel in the host; the core never uses setTimeout).
      yieldToHost: (typeof H.yield === 'function')
        ? () => Promise.resolve(H.yield()) : undefined,
@@ -444,7 +582,7 @@ index bf5c89d..f740d34 100644
      // Called by the scheduler only when every process is blocked.  In real
      // time (the default) it waits for the nearest timer through the host's
      // sleep (setTimeout in node, so other events, Ctrl-C and promises run);
-@@ -2554,6 +2795,7 @@ function create(host, options) {
+@@ -2554,6 +2881,7 @@ function create(host, options) {
        });
      },
      closeAllFds: (p) => {
@@ -453,10 +591,18 @@ index bf5c89d..f740d34 100644
          if (p.pending.cancel) { try { p.pending.cancel(); } catch (e) {} }
          p.pending = null;
 diff --git a/tools/wasmproc.js b/tools/wasmproc.js
-index d1360b5..27a7fc9 100644
+index d1360b5..56d6391 100644
 --- a/tools/wasmproc.js
 +++ b/tools/wasmproc.js
-@@ -96,6 +96,8 @@ class Scheduler {
+@@ -66,6 +66,7 @@ class Process {
+     this.fresh = true;
+     this.resuming = false;
+     this.pending = null;
++    this.spawn = null;       // what a child of spawn has to do before its program
+     this.rt = null;          // the host's wasm/runtime state for this process
+     this.argv = [];
+     this.env = new Map();
+@@ -96,6 +97,8 @@ class Scheduler {
      this.clockMs = 0;
      this.sliceMs = 10;   // yield to the host event loop at least this often
      this.lastPid = 0;    // round-robin cursor for pickRunnable()
@@ -465,7 +611,7 @@ index d1360b5..27a7fc9 100644
    }
    allocatePid() {
      let p = this.nextPid++;
-@@ -214,6 +216,11 @@ class Scheduler {
+@@ -214,6 +217,11 @@ class Scheduler {
    async runAsync() {
      const sliceMs = this.sliceMs;
      const hostNow = () => (this.host.now ? Number(this.host.now()) : Date.now());
@@ -477,7 +623,7 @@ index d1360b5..27a7fc9 100644
      let sliceStart = hostNow();
      for (;;) {
        if (this.host.hasPendingInterrupt && this.host.hasPendingInterrupt()) {
-@@ -239,11 +246,34 @@ class Scheduler {
+@@ -239,11 +247,34 @@ class Scheduler {
          break;
        }
        this.step(proc);
@@ -512,7 +658,7 @@ index d1360b5..27a7fc9 100644
          if (proc.status === 'quantum') proc.status = 'ready';
          sliceStart = hostNow();
          if (this.host.hasPendingInterrupt && this.host.hasPendingInterrupt()) {
-@@ -251,6 +281,7 @@ class Scheduler {
+@@ -251,6 +282,7 @@ class Scheduler {
          }
          continue;
        }

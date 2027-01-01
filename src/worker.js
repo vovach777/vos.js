@@ -48,7 +48,7 @@ async function load(name) {
 }
 
 // python3 lives in the repository vos-packages, beside this one: on GitHub Pages both are folders of one site.
-const PYTHON = '../../vos-packages/python3/3.12.8-2/python3.vwpk';
+const PYTHON = '../../vos-packages/python3/3.12.8-3/python3.vwpk';
 
 async function loadPython(fs) {
   const files = await self.Vwpk.read(new Uint8Array(await (await load(PYTHON)).arrayBuffer()));

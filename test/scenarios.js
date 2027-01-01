@@ -22,10 +22,15 @@
 
   // Apart from the rest, in test/?big and node test/node.js --big: a phone may close the page for it.
   const big = [
-    ['python3: 200 MB of objects', async (t) => {
-      await type(t, 'big.py', ['a = [bytes([i]) * 10**7 for i in range(20)]',
-        'print(sum(len(x) for x in a) // 10**6, [x[-1] for x in a] == list(range(20)))']);
-      same(await run(t, 'python3 big.py', 120000), '200 True');
+    // The programs start without a copy of those 200 MB, see spawnProcess in core/wasmcore.js.
+    ['python3: 200 MB of objects, ten programs started from there', async (t) => {
+      await type(t, 'big.py', ['import subprocess as s, time', 'a = [bytes([i]) * 10**7 for i in range(20)]',
+        'print(sum(len(x) for x in a) // 10**6, [x[-1] for x in a] == list(range(20)), flush=True); t = time.time()',
+        'print([s.run(["sh", "-c", f"exit {i}"]).returncode for i in range(10)])',
+        'print(round((time.time() - t) * 100), "ms each")']);
+      const s = await run(t, 'python3 big.py', 120000);
+      same(s.replace(/\d+ ms each$/, ''), '200 True\n[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]\n');
+      t.note(s.split('\n').pop());
     }]
   ];
 
@@ -256,6 +261,25 @@
         's.run(["tcc", "q.c", "-o", "q"], check=True)',
         'r = s.run(["./q"], capture_output=True); print(r.returncode, r.stdout)']);
       same(await run(t, 'python3 p.py', 60000), "['b', 'a']\n['X', 'Y']\n5 b'42'");
+    }],
+    ['python3: subprocess without fork: errors, descriptors, folder, signals', async (t) => {
+      await type(t, 'sp.py', ['import os, subprocess as s, signal, sys',
+        'def e(*a, **k):', '    try: return s.run(*a, **k).returncode', '    except OSError as x: return type(x).__name__, x.filename',
+        'os.makedirs("spd", exist_ok=True)', 'open("spd/here", "w").write("#!/bin/sh\\npwd; echo $A-$B; umask\\n")',
+        'print(e(["/nope"]), e(["./spd/here"]), e(["true"], cwd="/nope"))', 'os.chmod("spd/here", 0o755)',
+        // ./here is looked for in the new folder: between fork and exec the core took the old one
+        'print(s.run(["./here"], cwd="spd", env={"A": "1"}, umask=0o77, capture_output=True).stdout.split())',
+        'r, w = os.pipe(); r2, w2 = os.pipe()',
+        'print(s.run(["sh", "-c", f"echo in >&{w}; echo no >&{w2}"], pass_fds=[w], stderr=s.DEVNULL).returncode != 0, os.read(r, 9))',
+        'os.close(w); print(os.read(r, 9))',
+        'n = []; signal.signal(signal.SIGCHLD, lambda *a: n.append(1)); e(["/nope"]); s.run(["true"]); print(len(n))',
+        // 0, 1 and 2 in the wrong order: stdout comes from 2, stderr from 1
+        'a, b = os.dup(1), os.dup(2); f = open("o1", "w+"); g = open("o2", "w+"); os.dup2(f.fileno(), 1); os.dup2(g.fileno(), 2)',
+        's.run(["sh", "-c", "echo out; echo err >&2"], stdout=2, stderr=1)', 'os.dup2(a, 1); os.dup2(b, 2); f.seek(0); g.seek(0)',
+        'print(f.read().split(), g.read().split())', 'os.close(1); q = s.run(["echo", "x"], stdout=s.PIPE).stdout; os.dup2(a, 1); print(q)',
+        'try: print(os.waitpid(-1, os.WNOHANG))', 'except ChildProcessError: print("nobody left")']);
+      same(await run(t, 'python3 sp.py', 60000), "('FileNotFoundError', '/nope') ('PermissionError', './spd/here') ('FileNotFoundError', '/nope')\n" +
+        "[b'/root/spd', b'1-', b'0077']\nTrue b'in\\n'\nb''\n2\n['err'] ['out']\nb'x\\n'\nnobody left");
     }],
     ['python3: json, re, gzip, sha256, decimal, datetime', async (t) => {
       await type(t, 'm.py', ['import json, re, gzip, hashlib, decimal, datetime',

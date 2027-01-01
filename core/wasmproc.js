@@ -67,6 +67,7 @@ class Process {
     this.fresh = true;
     this.resuming = false;
     this.pending = null;
+    this.spawn = null;       // what a child of spawn has to do before its program
     this.rt = null;          // the host's wasm/runtime state for this process
     this.argv = [];
     this.env = new Map();

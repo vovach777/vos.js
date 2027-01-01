@@ -369,6 +369,13 @@ function create(host, options) {
     }
     return arr;
   }
+  function readEnv(ptr) {     // the array of execve; NULL: what the process has
+    if (!Number(ptr)) return new Map(env);
+    return new Map(readPtrArray(ptr).map((s) => {
+      const i = s.indexOf('=');
+      return i < 0 ? [s, ''] : [s.slice(0, i), s.slice(i + 1)];
+    }));
+  }
   function writeI32(addr, v) {
     new DataView(memory.buffer).setInt32(Number(addr), v, true);
   }
@@ -395,7 +402,7 @@ function create(host, options) {
     if (eOrCode === HOST_SUSPEND) throw eOrCode;
     const code = typeof eOrCode === 'number' ? eOrCode : errnoOf(eOrCode);
     lastErrno = code;
-    writeI32(errnoAddr, code);
+    if (memory) writeI32(errnoAddr, code);   // none yet between spawn and its exec
     return -1;
   }
 
@@ -1345,13 +1352,7 @@ function create(host, options) {
       };
       case 'execve': return (pPath, argvPtr, envpPtr) => {
         const argv = readPtrArray(argvPtr);
-        const envMap = Number(envpPtr)
-          ? new Map(readPtrArray(envpPtr).map((s) => {
-              const i = s.indexOf('=');
-              return i < 0 ? [s, ''] : [s.slice(0, i), s.slice(i + 1)];
-            }))
-          : new Map(env);
-        return startExec(proc, readCStr(pPath), argv, envMap);
+        return startExec(proc, readCStr(pPath), argv, readEnv(envpPtr));
       };
       case 'execv': return (pPath, argvPtr) => {
         return startExec(proc, readCStr(pPath), readPtrArray(argvPtr), new Map(env));
@@ -1893,6 +1894,7 @@ function create(host, options) {
           terminal.flush(Number(arg));
           return 0;
         }
+        if (c === 1785) return spawnProcess(proc, Number(arg));
         if (f < 0 || !fdTable.has(f)) { setErrno(9); return -1; }
         if (c === 5 || c === 6 || c === 7) {   // F_GETLK/F_SETLK/F_SETLKW
           const ptr = Number(arg);
@@ -2432,6 +2434,89 @@ function create(host, options) {
     p.suspend('execing');
     return 0;
   }
+  // fork and exec in one call: fcntl(-1, 1785, struct *), -1 in a core that does
+  // not have it.  The parent's memory is neither copied nor unwound: the child is
+  // a process without an instance, it takes its descriptors at once and does the
+  // rest on its first turn (runSpawn), where a program that has to be fetched may
+  // keep it waiting.  The struct, 8 bytes for each field:
+  //    0 files: char *[], the names to try one after another, NULL at the end
+  //    8 argv, 16 envp (NULL: the environment that the core knows), 24 cwd or NULL
+  //   32 int (*fds)[2], 40 their number: { from, to } puts the parent's `from` under
+  //      `to`, { from, -1 } closes it.  `from` is always the parent's number, so no
+  //      order can spoil it; of two with one `to` the later wins.  `to` loses CLOEXEC
+  //   48 flags, 1: close the others from 3 up, but for err_fd
+  //   56 umask or -1, 64 process group (0: a new one) or -1
+  //   72 signals that are not ignored any more, a bit for each
+  //   80 err_fd, 88 char *[3]: what to write there when a descriptor, cwd or exec
+  //      fails, with %x for errno.  The child then exits with 255.  exec closes
+  //      err_fd by its CLOEXEC, so an empty end of file says that it worked
+  function spawnProcess(p, ptr) {
+    const dv = new DataView(memory.buffer);
+    const num = (at) => Number(dv.getBigInt64(ptr + at, true));
+    const errFd = num(80), texts = num(88), closeOthers = !!(num(48) & 1), mask = num(56), group = num(64);
+    const files = new Map(), flags = new Map();
+    for (const [fd, obj] of fdTable) {
+      if (popenFds.has(fd) || (closeOthers && fd > 2 && fd !== errFd)) continue;
+      files.set(fd, obj);
+      if (fdFlags.has(fd)) flags.set(fd, fdFlags.get(fd));
+    }
+    let bad = 0;
+    for (let i = 0, at = num(32); i < num(40); i++, at += 8) {
+      const from = dv.getInt32(at, true), to = dv.getInt32(at + 4, true);
+      if (!fdTable.has(from)) { bad = 9; continue; }
+      if (to < 0) files.delete(from); else files.set(to, fdTable.get(from));
+      flags.delete(to < 0 ? from : to);
+    }
+    for (const obj of files.values()) obj.refs++;
+    const ignored = new Map();
+    for (const [sig, act] of sigActions)
+      if (act.handler === 1n && !(BigInt(num(72)) & sigBit(sig))) ignored.set(sig, act);
+    const child = new Process(sched, sched.allocatePid(), p.pid, p.moduleRec);
+    child.parent = p;
+    child.pgid = group < 0 ? (p.pgid || p.pid) : (group || child.pid);
+    child.cwd = cwd;
+    child.spawn = {
+      files: readPtrArray(num(0)), argv: readPtrArray(num(8)), env: readEnv(num(16)),
+      cwd: num(24) ? readCStr(num(24)) : null, bad, errno: 0, errFd,
+      texts: [0, 8, 16].map((at) => readCStr(dv.getBigUint64(texts + at, true)))
+    };
+    child.rt = {
+      meta, memory: null, exp: null, scratchBase: 0, scratchOff: 0, errnoAddr: 0, lastErrno: 0, ctimePtr: 0,
+      fdFlags: flags, mmapMaps: new Map(), dirState: new Map(), fdTable: files,
+      popenFds: new Map(), nextPopenFd: 1000,
+      sigActions: ignored, nodeSigHandlers: new Map(), sigMask: 0n, sigPending: 0n,
+      sjLive: new Set(), sjLast: 0, atexitFns: [], strerrorCache: new Map(), envPtrs: new Map(),
+      procUmask: mask < 0 ? procUmask : mask & 0o777, cwd, env: new Map(), addrToName: null
+    };
+    sched.addChild(child);
+    return child.pid;
+  }
+  // The child of spawnProcess before its program.  After a host call that was not
+  // ready it comes here again: what is done already is taken out of s.
+  function runSpawn(p) {
+    const s = p.spawn;
+    const fail = (code, text) => {
+      const obj = pipeFd(s.errFd);
+      if (obj) obj.pipe.write(Bytes.from(text.replace('%x', code.toString(16))));
+      sched.finish(p, 255, 0);
+    };
+    if (s.bad) return fail(s.bad, s.texts[0]);
+    if (s.cwd !== null) {
+      const rp = resolvePath(s.cwd);
+      let st;
+      try { st = hcall(p, 'stat', rp); } catch (e) { if (e === HOST_SUSPEND) throw e; return fail(errnoOf(e), s.texts[1]); }
+      if (!isDir(st)) return fail(20, s.texts[1]);
+      cwd = p.cwd = rp;
+      s.cwd = null;
+    }
+    while (s.files.length) {
+      if (startExec(p, s.files[0], s.argv, s.env) === 0) { p.spawn = null; return; }
+      s.files.shift();
+      // the first error is told; that there is no such file, only when there is no other
+      if (!s.errno || s.errno === 2 || s.errno === 20) s.errno = lastErrno;
+    }
+    fail(s.errno || 2, s.texts[2]);
+  }
   // Send a signal to a wasm process from the host (Ctrl-C).  A handler gets a
   // pending bit and runs when its runtime is loaded again; the default
   // disposition terminates the process (the same rules as kill(2) above).
@@ -2681,6 +2766,7 @@ function create(host, options) {
     loadRuntime(p);
     p.resuming = false;
     try {
+      if (p.spawn) return runSpawn(p);
       // deliver signals received while this process was blocked
       if (!p.fresh && sigPending !== 0n) {
         if (meta.copy_stack && exp.__cs_suspend) exp.__cs_suspend.value = 0n;

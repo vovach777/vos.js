@@ -164,6 +164,6 @@ touch "$B/python"           # sysconfig wants a project folder
 rm -rf "$WORK/python-root"
 PYTHONPATH=$S/Lib "$N/python" -S "$here/pack_lib.py" "$S/Lib" "$here/lib" "$B"/build/lib.*/_sysconfigdata__linux_.py \
     "$WORK/python-root/usr/lib/python3.12"
-python3 "$here/pack_vwpk.py" "${VERSION:-3.12.8-2}" "$B/python.wasm" "$WORK/python-root" "$WORK/python3.vwpk"
+python3 "$here/pack_vwpk.py" "${VERSION:-3.12.8-3}" "$B/python.wasm" "$WORK/python-root" "$WORK/python3.vwpk"
 ls -l "$WORK/python3.vwpk"
 sha256sum "$WORK/python3.vwpk"

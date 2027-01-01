@@ -127,3 +127,88 @@
      if (result != FFI_OK) {
          PyErr_Format(PyExc_RuntimeError,
                       "ffi_prep_cif failed with %d", result);
+--- a/Modules/_posixsubprocess.c
++++ b/Modules/_posixsubprocess.c
+@@ -771,6 +771,64 @@
+ }
+ 
+ 
++#ifdef __VOS__
++/* fork() copies the whole memory of the interpreter only for exec() to throw it away.  Without preexec_fn the core does both
++   at once: what child_exec() does is written down here, and the core does it in the child.  It tells of an error through
++   errpipe_write in the same words.  The struct is described in core/wasmcore.js, spawnProcess. */
++#include <signal.h>
++extern int vos_spawn(const long long *what);
++extern char **environ;
++
++static pid_t
++spawn_in_core(char *const exec_array[], char *const argv[], char *const envp[], const char *cwd,
++              int p2cread, int p2cwrite, int c2pread, int c2pwrite, int errread, int errwrite,
++              int errpipe_read, int errpipe_write, int close_fds, int restore_signals, pid_t pgid_to_set,
++              int child_umask, const int *fds_to_keep, Py_ssize_t fds_to_keep_len)
++{
++    static const char *const texts[3] = {"OSError:%x:noexec", "OSError:%x:noexec:chdir", "OSError:%x:"};
++    const int parents[4] = {p2cwrite, c2pread, errread, errpipe_read};
++    const int childs[3] = {p2cread, c2pwrite, errwrite};
++    unsigned long long defaults = 0;
++    int n = 0;
++    int (*fds)[2] = PyMem_RawMalloc((fds_to_keep_len + 7) * sizeof *fds);
++
++    if (fds == NULL) {
++        errno = ENOMEM;
++        return -1;
++    }
++    for (Py_ssize_t i = 0; i < fds_to_keep_len; i++) {
++        if (fds_to_keep[i] != errpipe_write) {
++            fds[n][0] = fds[n][1] = fds_to_keep[i];
++            n++;
++        }
++    }
++    for (int i = 0; i < 4; i++) {
++        if (parents[i] != -1) {
++            fds[n][0] = parents[i];
++            fds[n++][1] = -1;
++        }
++    }
++    for (int i = 0; i < 3; i++) {
++        if (childs[i] != -1) {
++            fds[n][0] = childs[i];
++            fds[n++][1] = i;
++        }
++    }
++    if (restore_signals) {      /* as _Py_RestoreSignals() */
++        defaults = 1ULL << (SIGPIPE - 1) | 1ULL << (SIGXFSZ - 1);
++    }
++    const long long what[12] = {
++        (long long)exec_array, (long long)argv, (long long)(envp ? envp : environ), (long long)cwd,
++        (long long)fds, n, close_fds != 0, child_umask, pgid_to_set, (long long)defaults,
++        errpipe_write, (long long)texts,
++    };
++    pid_t pid = vos_spawn(what);
++    PyMem_RawFree(fds);
++    return pid;
++}
++#endif /* __VOS__ */
++
++
+ /* The main purpose of this wrapper function is to isolate vfork() from both
+  * subprocess_fork_exec() and child_exec(). A child process created via
+  * vfork() executes on the same stack as the parent process while the latter is
+@@ -801,6 +858,17 @@
+ 
+     pid_t pid;
+ 
++#ifdef __VOS__
++    if (preexec_fn == Py_None) {
++        pid = spawn_in_core(exec_array, argv, envp, cwd, p2cread, p2cwrite, c2pread, c2pwrite, errread, errwrite,
++                            errpipe_read, errpipe_write, close_fds, restore_signals, pgid_to_set, child_umask,
++                            fds_to_keep, fds_to_keep_len);
++        if (pid > 0) {
++            return pid;
++        }
++        /* a core without that call: fork(), as before */
++    }
++#endif
+ #ifdef VFORK_USABLE
+     PyThreadState *vfork_tstate_save;
+     if (child_sigmask) {

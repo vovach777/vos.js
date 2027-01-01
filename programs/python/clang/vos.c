@@ -44,6 +44,9 @@ int execve(const char *path, char *const *argv, char *const *envp)
 int execv(const char *path, char *const *argv) { return execve(path, argv, environ); }
 _Noreturn void _exit(int code) { core__exit(code); __builtin_trap(); }
 _Noreturn void abort(void) { core_abort(); __builtin_trap(); }
+/* fork and exec at once (core/wasmcore.js, spawnProcess): the struct is described there.  Not more than 0: an older core,
+   which does not know the number and finds no descriptor -1. */
+int vos_spawn(const i64 *what) { return core_fcntl(-1, 1785, (i64)what); }
 double sqrt(double x) { return __builtin_sqrt(x); }
 
 /* The core calls a handler by its exported name: it knows one, vos_signal, under the address 4096 (see link.py). */
