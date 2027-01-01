@@ -1,0 +1,1878 @@
+diff --git a/docs/WASMGEN.md b/docs/WASMGEN.md
+index 5b09c0e..fad66ad 100644
+--- a/docs/WASMGEN.md
++++ b/docs/WASMGEN.md
+@@ -83,11 +83,27 @@ C адрес всегда помещается в 32 бита.
+   Спуск ниже `stack_limit + STACK_RESERVE` невозможен; если и куча не дала памяти, это
+   `__wasmgen_die`/trap. В pymat стек 16 KiB с дозаказом куска из кучи (`_more`).
+ - **линейная память растёт**: `memory.grow` используется хозяином (`tools/wasmhost.js`)
+-  для временных буферов (пути, `getenv`, `getcwd`, строки ошибок); начальный размер
+-  задаётся метаданными (`memory_pages`). Это не переаллокация: память только растёт, а
+-  указатели остаются смещениями от нуля. `wasm_libc.c` держит кучу `malloc` в статическом
+-  массиве 64 МиБ внутри линейной памяти (поэтому начальный размер модуля с `wasm_libc.o`
+-  около 67-70 МиБ).
++  для временных буферов (пути, `getenv`, `getcwd`, строки ошибок) и, с
++  `--heap-grows`, самой библиотекой C; начальный размер задаётся метаданными
++  (`memory_pages`). Это не переаллокация: память только растёт, а указатели остаются
++  смещениями от нуля.
++- **`--heap-grows` и `wasm_libc.c -DHEAP_GROWS`** (включено для busybox и tcc в
++  `tools/build_wasm.sh`; по умолчанию выключено). Без флага `wasm_libc.c` держит кучу
++  `malloc` в статическом массиве 64 МиБ внутри линейной памяти, поэтому начальный размер
++  модуля с `wasm_libc.o` около 67-70 МиБ. С флагом:
++  `core_base` = конец данных, выровненный вверх до 64 КиБ;
++  арена хозяина — `[core_base, core_base + 4 МиБ)`, её конец пишется в метаданные как
++  `core_end`; стек программы — `[core_end, core_end + stack_size)`; копируемый стек
++  (`--copy-stack`) — сразу за стеком; куча C начинается с `core_base + 6 МиБ` и растёт
++  вызовами `memory.grow`. `memory_pages` в метаданных — это `core_base / 64 КиБ` (конец
++  страниц данных), поэтому модуль стартует маленьким и не занимает 64 МиБ в Safari до
++  первого `malloc`. Граница арены обязательна: `alloc` в `tools/wasmcore.js` сверяется с
++  `core_end` и за ним даёт `ENOMEM`, иначе растущая куча выделила бы адрес внутри себя
++  (без поля `core_end` поведение прежнее). `mmap` при заданном `core_end` берёт память из
++  `malloc` самой программы с выравниванием 4096 и освобождает её в `munmap`, так что
++  отображение больше 4 МиБ не попадает в арену хозяина и не затирает кучу или стек.
++  Стеки и копируемый стек лежат ниже кучи; `--heap-grows` требует
++  `stack_size + copy_stack <= 2 МиБ` (по умолчанию 1 МиБ + 1 МиБ).
+ 
+ ### 2.3. ABI функций wasm: int → i64, float → f64
+ 
+@@ -227,7 +243,8 @@ python3 tools/pycabi.py -o libpy.a
+   `strcasecmp/strncasecmp`;
+ - `ctype`, `abs/labs/llabs`;
+ - `malloc/calloc/realloc/free/aligned_alloc/memalign/posix_memalign` — в статическом массиве
+-  64 МиБ внутри линейной памяти;
++  64 МиБ внутри линейной памяти, а с `-DHEAP_GROWS` (и `--heap-grows` материализатора) —
++  растущая `memory.grow` куча над ареной хозяина, см. 2.2;
+ - `strtoul/strtol/strtoull/strtoll` (переполнение и `ERANGE` как в glibc, границы
+   `LONG_MIN`/`LONG_MAX`/`ULLONG_MAX`), `atoi/atol/atoll`, `qsort`, `bsearch`; `qsort` —
+   introsort: Hoare-разбиение с опорным средним элементом, insertion sort на хвостах до 16
+@@ -314,7 +331,9 @@ python3 tools/wasmmat.py prog.elf -o prog.wasm
+ wasm (`--copy-stack`) и запускает (так работает `tcc -nostdlib m.c -o a.out && ./a.out`;
+ `WASMGEN_PYTHON` задаёт питон, по умолчанию `python3`); `WASMGEN_INTERACTIVE=1` включает
+ интерактивный режим без tty (доставка Ctrl-C потомкам); `WASMGEN_VIRTUAL_TIME=1` включает
+-условные часы (для гейтов). По умолчанию время настоящее: `date +%s` совпадает с
++условные часы (для гейтов); `WASMGEN_REPORT_MEMORY=1` печатает в stderr размер линейной
++памяти до и после запуска и сколько байт арены хозяина занято (`wasm memory bytes: A -> B,
++scratch used: N`) — диагностика для гейтов вроде `dirs.c`. По умолчанию время настоящее: `date +%s` совпадает с
+ `sleep N`, а `sleep` ждёт через `setTimeout` планировщика, отдавая цикл событий node.
+ Виртуальные часы начинаются с 1700000000 секунд и перескакивают к ближайшему сроку только
+ тогда, когда все процессы спят.
+@@ -328,7 +347,8 @@ wasm (`--copy-stack`) и запускает (так работает `tcc -nostd
+   `результат & 0xff` (как `sys.exit(entry & 0xff)` в `pymat`);
+ - `memory`;
+ - кастомная секция `wasmgen` — JSON с `generator`, `format`, `entry`, `memory_pages`,
+-  `stack_top`, `stack_limit`, `data_end`, `imports`, `pyvars`, `functions:
++  `core_end` (конец арены хозяина при `--heap-grows`, иначе `null`), `stack_top`,
++  `stack_limit`, `data_end`, `imports`, `pyvars`, `functions:
+   {pyname: {addr, params, result, vararg, wasm_params, wasm_result}}`, `cabi`, `atexit`.
+   Её читают `wasmhost.js` и `wasmpy` (для конвертации аргументов/результатов); `wasmhost.js`
+   после возврата `_start` вызывает функцию `atexit` из метаданных (если она есть), чтобы
+@@ -395,6 +415,12 @@ OPFS, File System Access) без потоков wasm и `SharedArrayBuffer`. О
+ - `getcwd(buf:ptr, size:int) -> ptr|0`, `chdir(path) -> 0|-1`.
+ - `realpath(path, resolved:ptr) -> ptr|0`, `readlink(path, buf:ptr, size:int) -> n:int|-1`.
+ - `opendir(path:ptr) -> ptr|0`, `readdir(dir:ptr) -> ptr|0`, `closedir(dir) -> 0|-1`.
++  Запись каталога живёт в арене хозяина (280 байт). `closedir` возвращает её в список
++  свободных записей этого процесса, и следующий `opendir` берёт её снова: цикл из 40 000
++  `opendir`/`closedir` держит в арене 280 байт, а не 11 МБ (гейт `tests/pygen/run_wasm.sh`,
++  `dirs.c`). Список свободных хранится рядом с `dirState` в `saveRuntime`/`loadRuntime` и
++  копируется при `fork`, так что родитель и ребёнок не выдают адрес из чужой памяти.
++  Повторный `closedir`, чужой указатель и `NULL` дают `-1` с `EINVAL` (`dirs_err.c`).
+ - `mmap(addr, len, prot, flags, fd, off) -> ptr|-1` и `munmap(addr, len) -> 0|-1`:
+   только анонимные (`MAP_PRIVATE|MAP_ANONYMOUS`) и файловые `MAP_PRIVATE` (содержимое
+   читается в память), из статической области хозяина в линейной памяти (отдельно от
+@@ -768,7 +794,7 @@ program, goto, setjmp, fuzz и UB, selfhost и tests2 — в node через `to
+ `wasm_libc.o`.
+ 
+ Последний прогон (wasm-гейты на node 22):
+-**`wasm gates passed: 57`**, 0 FAIL, скрипт выходит с кодом 0. Прошли все гейты, в том числе:
++**`wasm gates passed: 60`**, 0 FAIL, скрипт выходит с кодом 0. Прошли все гейты, в том числе:
+ - 9 чистых гейтов в wasmtime через `tools/wasmpy.py`: `return42`, `arith1`, `alu2`, `ctl`,
+   `fuzz`, `mem`, `call`, `align`, `flt`;
+ - `qsort (200000: descending, equal, sawtooth, random)`, `getcwd/free and malloc fuzz
+@@ -791,6 +817,8 @@ program, goto, setjmp, fuzz и UB, selfhost и tests2 — в node через `to
+ - `libc_cmp (exit 3)` и fuzz библиотеки: `printf/strtol/strings fuzz` против gcc на
+   случайных форматах, числах и граничных значениях с постоянным зерном;
+ - `posix`, `signals`, `scanf`, `scanf: a missing pointer`, `regex`;
++- `opendir/closedir: 40000 opens reuse 280 bytes, fork copies the free list`,
++  `closedir: repeated, foreign and null pointers give EINVAL`;
+ - VLA: `vla: vla.c, stack.c, 7 UB cases, 17 jumps as gcc`, `vla fuzz`;
+ - selfhost: `selfhost wasm: hello.o, tcc.o (721970 bytes), foldub.o, target PY tcc.o`;
+ - `tests2`: gate 119/121 PASS, 2 известных FAIL в `tests2.wasm.fail`:
+diff --git a/lib/wasm/wasm_libc.c b/lib/wasm/wasm_libc.c
+index 492540e..28a4add 100644
+--- a/lib/wasm/wasm_libc.c
++++ b/lib/wasm/wasm_libc.c
+@@ -222,9 +222,18 @@ __attribute__((weak)) long long llabs(long long x) { return x < 0 ? -x : x; }
+ 
+ /* ---------------------------------------------------------------- malloc */
+ #define HEAP_SIZE (64UL * 1024UL * 1024UL)
++#ifdef HEAP_GROWS
++/* The host puts the stack, the copyable stack and its scratch arena in the
++   gap below the heap: 4 MiB of scratch, 1 MiB of stack, 1 MiB of copyable
++   stack.  The heap itself starts there and grows with memory.grow. */
++#define HEAP_GROW_GAP (6UL * 1024UL * 1024UL)
++extern unsigned char _end;
++#define wasm_heap ((unsigned char *)((((unsigned long)&_end + 65535UL) & ~65535UL) + HEAP_GROW_GAP))
++#else
+ /* malloc must return pointers aligned for any type; wasm's default alignment
+    of a byte array is 1, and Hdr is 48 bytes, so align the arena itself. */
+ static unsigned char wasm_heap[HEAP_SIZE] __attribute__((aligned(16)));
++#endif
+ 
+ typedef struct Hdr {
+     size_t size;          /* payload bytes */
+@@ -315,16 +324,81 @@ static void free_remove(Hdr *h)
+     h->fnext = h->fprev = 0;
+ }
+ 
++#ifdef HEAP_GROWS
++static size_t heap_now;        /* bytes of the heap covered by linear memory */
++static size_t heap_capacity;   /* bytes of linear memory above wasm_heap */
++
++static int heap_grow(size_t need)
++{
++    Hdr *tail = heap_head;
++    size_t tail_bytes, target, to, have, more;
++    long old;
++    while (tail->next) tail = tail->next;
++    tail_bytes = (tail->free && (unsigned char *)(tail + 1) + tail->size == wasm_heap + heap_now)
++                 ? tail->size + sizeof(Hdr) : 0;
++    /* A free tail already counts toward the request, and the heap is doubled
++       (or grown to what the request needs): where the engine copies memory on
++       every grow, few steps matter. */
++    target = heap_now - tail_bytes + need + sizeof(Hdr);
++    if (need > HEAP_SIZE || target > HEAP_SIZE) return 0;
++    target = (target + 65535UL) & ~65535UL;
++    if (target > HEAP_SIZE) return 0;
++    to = heap_now * 2;
++    if (to < target) to = target;
++    if (to > HEAP_SIZE) to = HEAP_SIZE;
++    for (;;) {
++        have = heap_capacity;
++        if (have >= to) break;
++        more = (to - have + 65535UL) / 65536UL;
++        old = __builtin_wasm_memory_grow(0, more);
++        if (old >= 0) {
++            heap_capacity = ((size_t)old + more) * 65536UL - (unsigned long)wasm_heap;
++            break;
++        }
++        if (to == target) return 0;
++        to = target;
++    }
++    if (tail_bytes) {
++        free_remove(tail);
++        tail->size = to - ((unsigned char *)(tail + 1) - wasm_heap);
++        free_insert(tail);
++    } else {
++        Hdr *nh = (Hdr *)(wasm_heap + heap_now);
++        nh->size = to - heap_now - sizeof(Hdr);
++        nh->next = 0;
++        nh->prev = tail;
++        tail->next = nh;
++        nh->fnext = nh->fprev = 0;
++        nh->free = 1;
++        nh->pad = 0;
++        free_insert(nh);
++    }
++    heap_now = to;
++    return 1;
++}
++#endif
++
+ static void heap_init(void)
+ {
++#ifdef HEAP_GROWS
++    {
++        long old = __builtin_wasm_memory_grow(0, 16);
++        heap_capacity = old < 0 ? 0 : ((size_t)old + 16) * 65536UL - (unsigned long)wasm_heap;
++        heap_now = heap_capacity > HEAP_SIZE ? HEAP_SIZE : heap_capacity;
++    }
++#endif
+     heap_head = (Hdr *)wasm_heap;
+-    heap_head->size = HEAP_SIZE - sizeof(Hdr);
+     heap_head->next = 0;
+     heap_head->prev = 0;
+     heap_head->fnext = 0;
+     heap_head->fprev = 0;
+     heap_head->free = 1;
+     heap_head->pad = 0;
++#ifdef HEAP_GROWS
++    heap_head->size = heap_now >= sizeof(Hdr) ? heap_now - sizeof(Hdr) : 0;
++#else
++    heap_head->size = HEAP_SIZE - sizeof(Hdr);
++#endif
+     free_insert(heap_head);
+     heap_ready = 1;
+     heap_mark(wasm_heap, sizeof(Hdr));
+@@ -370,7 +444,12 @@ static void *malloc_impl(size_t n, int high)
+                 best = h;
+                 if (h->size == n) break;
+             }
+-    if (!best) return 0;
++    if (!best) {
++#ifdef HEAP_GROWS
++        if (heap_grow(n)) return malloc_impl(n, high);
++#endif
++        return 0;
++    }
+     free_remove(best);
+     if (high && best->size >= n + sizeof(Hdr) + 16) {
+         /* take the block from the high end of the free chunk, leaving the
+diff --git a/py-gen.c b/py-gen.c
+index 70300db..d8a9725 100644
+--- a/py-gen.c
++++ b/py-gen.c
+@@ -626,6 +626,20 @@ ST_FUNC void ggoto(void)
+     tcc_error("pygen: computed goto is not supported");
+ }
+ 
++/* __builtin_wasm_memory_grow(memory, delta pages): the old page count, or -1.
++   Emitted as the wasm memory.grow instruction; wasmmat turns it into wasm,
++   wasm_libc.c uses it for HEAP_GROWS. */
++ST_FUNC void gen_wasm_memory_grow(void)
++{
++    int r = gv(RC_INT);
++    py_emit("memgrow r%d, r%d", REG_IRET, r & VT_VALMASK);
++    vpop();
++    vpop();
++    vpushi(0);
++    vtop->type.t = VT_LONG | VT_LLONG;
++    vtop->r = REG_IRET;
++}
++
+ /* ------------------------------------------------------------------ */
+ /* functions */
+ 
+diff --git a/tcc.h b/tcc.h
+index ea86627..7ddfd7e 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -1733,6 +1733,7 @@ ST_FUNC int gjmp_cond(int op, int t);
+ ST_FUNC int gjmp_append(int n, int t);
+ ST_FUNC void gen_opi(int op);
+ ST_FUNC void gen_opf(int op);
++ST_FUNC void gen_wasm_memory_grow(void);
+ ST_FUNC void gen_cvt_ftoi(int t);
+ ST_FUNC void gen_cvt_itof(int t);
+ ST_FUNC void gen_cvt_ftof(int t);
+diff --git a/tccgen.c b/tccgen.c
+index ac81ba8..e7b7179 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -6660,6 +6660,12 @@ ST_FUNC void unary(void)
+     	parse_builtin_params(0, "ee");
+     	vpop();
+             break;
++#ifdef TCC_TARGET_PY
++        case TOK_builtin_wasm_memory_grow:
++            parse_builtin_params(0, "ee");
++            gen_wasm_memory_grow();
++            break;
++#endif
+         case TOK_builtin_types_compatible_p:
+     	parse_builtin_params(0, "tt");
+     	n = compare_types(&vtop[-1].type, &vtop[0].type, 1);
+diff --git a/tcctok.h b/tcctok.h
+index 5d8da18..c196d9f 100644
+--- a/tcctok.h
++++ b/tcctok.h
+@@ -174,6 +174,7 @@
+      DEF(TOK_builtin_frame_address, "__builtin_frame_address")
+      DEF(TOK_builtin_return_address, "__builtin_return_address")
+      DEF(TOK_builtin_expect, "__builtin_expect")
++     DEF(TOK_builtin_wasm_memory_grow, "__builtin_wasm_memory_grow")
+      DEF(TOK_builtin_unreachable, "__builtin_unreachable")
+      DEF(TOK_builtin_assume_aligned, "__builtin_assume_aligned")
+      DEF(TOK_builtin_require_aligned, "__builtin_require_aligned")
+diff --git a/tests/pygen/busybox_programs_check.py b/tests/pygen/busybox_programs_check.py
+index 1d4bf96..f6c246f 100755
+--- a/tests/pygen/busybox_programs_check.py
++++ b/tests/pygen/busybox_programs_check.py
+@@ -23,10 +23,13 @@ def main():
+     try:
+         bindir = os.path.join(d, "bin")
+         os.makedirs(bindir)
++        # Empty executable placeholders let busybox's own PATH search find the
++        # names.  They are not ELF and have no #! line, so wasmcore's exec takes
++        # them as names of host programs (NAME.wasm in WASMGEN_PROGDIR) instead
++        # of running the placeholder as a shell script.
+         for n in ("sqlite3", "tcc", "ffmpeg"):
+             p = os.path.join(bindir, n)
+-            with open(p, "w") as f:
+-                f.write("#!/bin/sh\n")
++            open(p, "w").close()
+             os.chmod(p, 0o755)
+         env = os.environ.copy()
+         env["PATH"] = bindir + ":" + env.get("PATH", "/usr/bin:/bin")
+diff --git a/tests/pygen/dirs.c b/tests/pygen/dirs.c
+new file mode 100644
+index 0000000..0a2020d
+--- /dev/null
++++ b/tests/pygen/dirs.c
+@@ -0,0 +1,86 @@
++/* opendir/closedir: closed directory records are reused by the next opendir
++   (40000 open/close must not grow the wasm memory), and after fork the parent
++   and the child keep independent directory state and free lists. */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <dirent.h>
++#include <sys/stat.h>
++#include <sys/wait.h>
++
++static int make_file(const char *path, const char *text)
++{
++    FILE *f = fopen(path, "w");
++    if (!f) return 0;
++    fputs(text, f);
++    return fclose(f) == 0;
++}
++
++static int has_entry(DIR *d, const char *name)
++{
++    struct dirent *e;
++    while ((e = readdir(d)) != 0)
++        if (strcmp(e->d_name, name) == 0) return 1;
++    return 0;
++}
++
++int main(void)
++{
++    DIR *d;
++    int i;
++
++    mkdir("dira", 0755);
++    mkdir("dirb", 0755);
++    if (!make_file("dira/alpha", "a") || !make_file("dirb/beta", "b")) {
++        puts("setup failed");
++        return 1;
++    }
++
++    for (i = 0; i < 40000; i++) {
++        d = opendir("dira");
++        if (!d) { printf("opendir failed at %d\n", i); return 2; }
++        if (closedir(d) != 0) { printf("closedir failed at %d\n", i); return 3; }
++    }
++    puts("40000 opendir/closedir ok");
++
++    int pfd[2];
++    if (pipe(pfd) != 0) { puts("pipe failed"); return 4; }
++    DIR *da = opendir("dira");
++    if (!da) { puts("opendir dira failed"); return 5; }
++    pid_t pid = fork();
++    if (pid < 0) { puts("fork failed"); return 6; }
++    if (pid == 0) {
++        char c;
++        close(pfd[1]);
++        if (read(pfd[0], &c, 1) != 1) _exit(10);
++        close(pfd[0]);
++        DIR *db = opendir("dirb");
++        int good = 1;
++        if (!db) good = 0;
++        if (!has_entry(da, "alpha") || has_entry(da, "beta")) good = 0;
++        if (db && (!has_entry(db, "beta") || has_entry(db, "alpha"))) good = 0;
++        if (db && closedir(db) != 0) good = 0;
++        if (closedir(da) != 0) good = 0;
++        _exit(good ? 0 : 11);
++    }
++    close(pfd[0]);
++    /* Give the parent's closed record back and take it again: the reused
++       address is the one the child still holds in its own copy of memory. */
++    if (closedir(da) != 0) { puts("parent closedir failed"); return 7; }
++    DIR *dc = opendir("dira");
++    if (!dc) { puts("parent reopen failed"); return 8; }
++    if (write(pfd[1], "x", 1) != 1) { puts("pipe write failed"); return 9; }
++    close(pfd[1]);
++    int status = 0;
++    if (waitpid(pid, &status, 0) != pid) { puts("waitpid failed"); return 12; }
++    int good = WIFEXITED(status) && WEXITSTATUS(status) == 0;
++    if (!has_entry(dc, "alpha") || has_entry(dc, "beta")) good = 0;
++    if (closedir(dc) != 0) good = 0;
++    printf("fork dirs %s\n", good ? "ok" : "bad");
++    unlink("dira/alpha");
++    unlink("dirb/beta");
++    rmdir("dira");
++    rmdir("dirb");
++    return good ? 0 : 13;
++}
+diff --git a/tests/pygen/dirs_err.c b/tests/pygen/dirs_err.c
+new file mode 100644
+index 0000000..3cf00cc
+--- /dev/null
++++ b/tests/pygen/dirs_err.c
+@@ -0,0 +1,35 @@
++/* closedir of an already closed or foreign DIR pointer fails with EINVAL
++   and does not touch the live directory records. */
++#include <stdio.h>
++#include <errno.h>
++#include <string.h>
++#include <dirent.h>
++
++int main(void)
++{
++    int bad = 0;
++    DIR *d = opendir(".");
++    if (!d) { puts("opendir failed"); return 2; }
++    DIR *live = opendir(".");
++    if (!live) { puts("second opendir failed"); return 2; }
++    if (closedir(d) != 0) { puts("first closedir failed"); bad |= 1; }
++    errno = 0;
++    if (closedir(d) != -1 || errno != EINVAL) {
++        printf("repeated closedir: rc/errno %d\n", errno);
++        bad |= 2;
++    }
++    int x = 0;
++    errno = 0;
++    if (closedir((DIR *)&x) != -1 || errno != EINVAL) {
++        printf("foreign closedir: errno %d\n", errno);
++        bad |= 4;
++    }
++    errno = 0;
++    if (closedir((DIR *)0) != -1 || errno != EINVAL) {
++        printf("null closedir: errno %d\n", errno);
++        bad |= 8;
++    }
++    if (closedir(live) != 0) { puts("live closedir failed"); bad |= 16; }
++    printf("dirs_err %s\n", bad ? "bad" : "ok");
++    return bad ? 1 : 0;
++}
+diff --git a/tests/pygen/heap_grows.c b/tests/pygen/heap_grows.c
+new file mode 100644
+index 0000000..0ae406b
+--- /dev/null
++++ b/tests/pygen/heap_grows.c
+@@ -0,0 +1,99 @@
++/* --heap-grows and wasm_libc.c -DHEAP_GROWS: the C heap starts above the host
++   gap and grows with memory.grow; the host scratch arena stays below the stack
++   and copyable stack.  A mapping larger than the 4 MiB arena must come from the
++   program's malloc and must not touch either stack or the heap. */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <unistd.h>
++#include <sys/mman.h>
++
++static long check(const unsigned char *p, size_t n, unsigned char v)
++{
++    long bad = 0;
++    for (size_t i = 0; i < n; i++) if (p[i] != v) bad++;
++    return bad;
++}
++
++static long deep(int level, unsigned char *keep, size_t n)
++{
++    unsigned char buf[4096];
++    memset(buf, (unsigned char)level, sizeof buf);
++    if (level == 0) return check(keep, n, 0x5A);
++    return deep(level - 1, keep, n) + (buf[4095] != (unsigned char)level);
++}
++
++int main(void)
++{
++    size_t n = 8 * 1024 * 1024;
++    unsigned char *p = malloc(n);
++    if (!p) { puts("malloc p failed"); return 1; }
++    memset(p, 0x5A, n);
++
++    void *m = mmap(0, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (m == MAP_FAILED) { perror("mmap"); return 2; }
++    if ((unsigned long)m & 4095) { puts("mmap is not page aligned"); return 3; }
++    memset(m, 0xA5, n);
++
++    long bad = check(p, n, 0x5A) + check((unsigned char *)m, n, 0xA5);
++    if (munmap(m, n) != 0) { puts("munmap failed"); return 4; }
++
++    unsigned char *q = malloc(n);
++    if (!q) { puts("malloc q failed"); return 5; }
++    memset(q, 0x3C, n);
++    bad += check(p, n, 0x5A) + check(q, n, 0x3C);
++    bad += deep(200, p, n);
++
++    /* many small allocations grow the heap across several pages and are reused */
++    void *v[256];
++    for (int i = 0; i < 256; i++) {
++        size_t sz = (size_t)(i % 32 + 1) * 1024;
++        v[i] = malloc(sz);
++        if (!v[i]) { puts("small malloc failed"); return 6; }
++        memset(v[i], i & 255, sz);
++    }
++    for (int i = 0; i < 256; i++) {
++        if (((unsigned char *)v[i])[0] != (i & 255)) bad++;
++        free(v[i]);
++    }
++    bad += check(p, n, 0x5A) + check(q, n, 0x3C);
++    free(p);
++    free(q);
++
++    /* A mapping that fails after the host has taken memory for it must return
++       that memory: a bad descriptor and a valid descriptor whose read fails
++       (a directory opened O_RDONLY), 40 mappings of 3 MiB each. */
++    for (int i = 0; i < 40; i++) {
++        errno = 0;
++        if (mmap(0, 3 << 20, PROT_READ, MAP_PRIVATE, 77, 0) != MAP_FAILED ||
++            errno != EBADF) {
++            puts("bad descriptor mmap did not fail with EBADF");
++            return 8;
++        }
++    }
++    int dfd = open("/", O_RDONLY);
++    if (dfd < 0) { puts("open / failed"); return 9; }
++    for (int i = 0; i < 40; i++) {
++        if (mmap(0, 3 << 20, PROT_READ, MAP_PRIVATE, dfd, 0) != MAP_FAILED) {
++            puts("directory mmap did not fail");
++            close(dfd);
++            return 10;
++        }
++    }
++    close(dfd);
++    void *after = malloc(60UL * 1024 * 1024);
++    if (!after) { puts("malloc 60 MiB after failed mmaps failed"); return 11; }
++    free(after);
++
++    /* A free tail counts when the heap grows: 40 MiB, free, then 60 MiB. */
++    void *a40 = malloc(40UL * 1024 * 1024);
++    if (!a40) { puts("malloc 40 MiB failed"); return 12; }
++    free(a40);
++    void *a60 = malloc(60UL * 1024 * 1024);
++    if (!a60) { puts("malloc 60 MiB after 40 MiB failed"); return 13; }
++    free(a60);
++    printf("bad=%ld\n", bad);
++    return bad ? 7 : 0;
++}
+diff --git a/tests/pygen/run_wasm.sh b/tests/pygen/run_wasm.sh
+index 0c35469..ffd064b 100755
+--- a/tests/pygen/run_wasm.sh
++++ b/tests/pygen/run_wasm.sh
+@@ -149,6 +149,10 @@ if ! $PYTCC -c -w "$top/lib/wasm/wasm_libc.c" -o "$t/wasm_libc.o"; then
+     echo "FAIL wasm_libc"
+     exit 2
+ fi
++if ! $PYTCC -c -w -DHEAP_GROWS "$top/lib/wasm/wasm_libc.c" -o "$t/wasm_libc_grow.o"; then
++    echo "FAIL wasm_libc HEAP_GROWS"
++    exit 2
++fi
+ LCC="$PYTCC -w -nostdlib -nostdinc -I$LIBPY/libpy/include -I$top/include"
+ 
+ # C library: the fixed printf/strtol/strings program and a generated one with
+@@ -262,6 +266,42 @@ else
+     cat "$t/scratch.txt" 2>/dev/null; no "million getenv/strerror/strsignal"
+ fi
+ 
++# opendir/closedir: 40000 open/close reuse one 280-byte host record (no growth of
++# the scratch area beyond that) and after fork parent and child keep independent
++# directory state and free lists
++if $CC -w -O0 "$here/dirs.c" -o "$t/dirs_ref" &&
++   "$t/dirs_ref" > "$t/dirs_ref.txt" &&
++   $LCC "$here/dirs.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/dirs.elf" &&
++   $WASMMAT "$t/dirs.elf" -o "$t/dirs.wasm" --copy-stack; then
++    rc2=0; WASMGEN_REPORT_MEMORY=1 run_wasm "$t/dirs.wasm" > "$t/dirs.txt" 2> "$t/dirs.err" || rc2=$?
++    set -- $(sed -n 's/^wasm memory bytes: \([0-9]*\) -> \([0-9]*\), scratch used: \([0-9]*\)$/\1 \2 \3/p' "$t/dirs.err")
++    dirsok=0
++    if [ "$#" = 3 ] && [ "$3" = 280 ] && [ $(( $2 - $1 )) -ge 0 ] && [ $(( $2 - $1 )) -le 65536 ]; then dirsok=1; fi
++    if [ "$rc2" = 0 ] && cmp -s "$t/dirs_ref.txt" "$t/dirs.txt" && [ "$dirsok" = 1 ]; then
++        ok "opendir/closedir: 40000 opens reuse 280 bytes, fork copies the free list"
++    else
++        cat "$t/dirs.txt" "$t/dirs.err" 2>/dev/null
++        no "opendir/closedir (exit $rc2, memory: $*)"
++    fi
++else
++    no "opendir/closedir (compile/materialize)"
++fi
++
++# closedir of an already closed, foreign or null pointer gives EINVAL
++if $LCC "$here/dirs_err.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/dirs_err.elf" &&
++   $WASMMAT "$t/dirs_err.elf" -o "$t/dirs_err.wasm" --copy-stack; then
++    rc2=0; WASMGEN_REPORT_MEMORY=1 run_wasm "$t/dirs_err.wasm" > "$t/dirs_err.txt" 2> "$t/dirs_err.err" || rc2=$?
++    if [ "$rc2" = 0 ] && grep -q '^dirs_err ok$' "$t/dirs_err.txt" &&
++       grep -q ', scratch used: 560$' "$t/dirs_err.err"; then
++        ok "closedir: repeated, foreign and null pointers give EINVAL"
++    else
++        cat "$t/dirs_err.txt" "$t/dirs_err.err" 2>/dev/null
++        no "closedir errors (exit $rc2)"
++    fi
++else
++    no "closedir errors (compile/materialize)"
++fi
++
+ # the same grid and control-flow fuzz as a whole program that prints the table itself
+ if $PYTCC -w -nostdlib -nostdinc -I"$LIBPY/libpy/include" -I"$top/include" -I"$t" "$t/fuzz_ref.c" \
+         "$t/wasm_libc.o" "$t/libpy.a" -o "$t/fuzz_w.elf" &&
+@@ -363,6 +403,35 @@ else
+     no "vla fuzz"
+ fi
+ 
++# --heap-grows: the C heap (built with -DHEAP_GROWS) grows in memory.grow and
++# mmap takes memory from the program's malloc; a mapping larger than the 4 MiB
++# host arena, a recursive stack and many small allocations must not collide.
++if $CC -w -O0 "$here/heap_grows.c" -o "$t/hg_ref" && "$t/hg_ref" > "$t/hg_ref.txt" &&
++   $LCC "$here/heap_grows.c" "$t/wasm_libc_grow.o" "$t/libpy.a" -o "$t/hg.elf" &&
++   $PY "$top/tools/wasmmat.py" -O1 --copy-stack --heap-grows "$t/hg.elf" -o "$t/hg.wasm" &&
++   run_wasm "$t/hg.wasm" > "$t/hg.txt" &&
++   cmp -s "$t/hg_ref.txt" "$t/hg.txt"; then
++    ok "heap grows: malloc, 8 MiB mmap, recursive stack, -O1, copy-stack"
++else
++    no "heap grows: malloc, 8 MiB mmap, recursive stack"
++fi
++
++# --heap-grows with setjmp/longjmp and signals (-O1, copy-stack)
++hg=ok
++for k in sj signals; do
++    if $CC -w -O0 "$here/$k.c" -o "$t/${k}_ref"; then
++        rc=0; "$t/${k}_ref" > "$t/${k}_ref.txt" 2>&1 || rc=$?
++    else hg="$k"; continue; fi
++    if $LCC "$here/$k.c" "$t/wasm_libc_grow.o" "$t/libpy.a" -o "$t/${k}_grow.elf" &&
++       $PY "$top/tools/wasmmat.py" -O1 --copy-stack --heap-grows "$t/${k}_grow.elf" -o "$t/${k}_grow.wasm"; then
++        rc2=0; run_wasm "$t/${k}_grow.wasm" > "$t/${k}_grow.txt" 2>&1 || rc2=$?
++        if [ "$rc" != "$rc2" ] || ! cmp -s "$t/${k}_ref.txt" "$t/${k}_grow.txt"; then hg="$k (gcc $rc, wasm $rc2)"; fi
++    else
++        hg="$k (compile/materialize)"
++    fi
++done
++if [ "$hg" = ok ]; then ok "heap grows with setjmp and signals (-O1, copy-stack)"; else no "heap grows with setjmp/signals ($hg)"; fi
++
+ # POSIX results, errno, structures; _exit(7)
+ if $CC -w "$here/posix.c" -o "$t/px_ref" &&
+    $LCC "$here/posix.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/px.elf" &&
+@@ -451,6 +520,19 @@ else
+     no "procs (compile/materialize)"
+ fi
+ 
++# procs with --heap-grows and -O1: fork, exec, pipe, dup2, waitpid
++if $LCC "$here/procs.c" "$t/wasm_libc_grow.o" "$t/libpy.a" -o "$t/procs_grow.elf" &&
++   $PY "$top/tools/wasmmat.py" -O1 --copy-stack --heap-grows "$t/procs_grow.elf" -o "$t/procs_grow.wasm"; then
++    rc2=0; WASMGEN_PROGDIR="$t/wbuild" run_wasm "$t/procs_grow.wasm" > "$t/procs_grow.txt" || rc2=$?
++    if [ "$rc2" = 0 ] && cmp -s "$t/procs_ref.txt" "$t/procs_grow.txt"; then
++        ok "procs with heap grows (-O1, copy-stack)"
++    else
++        no "procs with heap grows (exit $rc2)"
++    fi
++else
++    no "procs with heap grows (compile/materialize)"
++fi
++
+ # signals: handlers and masks; without a handler the signal ends the program
+ if $CC -w "$here/signals.c" -o "$t/sg_ref" &&
+    $LCC "$here/signals.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/sg.elf" &&
+@@ -467,6 +549,47 @@ else
+     no "signals (compile/materialize)"
+ fi
+ 
++# a trap of wasm is a signal of one program: SIGFPE, SIGILL, SIGSEGV in waitpid,
++# in a signal handler, in a forked child and with atexit
++if $LCC "$here/traps.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/tr.elf" &&
++   $WASMMAT "$t/tr.elf" -o "$t/tr.wasm" --copy-stack; then
++    rc2=0; run_wasm "$t/tr.wasm" > "$t/tr.txt" 2>&1 || rc2=$?
++    if [ "$rc2" = 0 ] && grep -q '^traps ok$' "$t/tr.txt"; then
++        ok "traps: SIGFPE, SIGILL, SIGSEGV in waitpid, in a signal handler, in a child, with atexit"
++    else
++        cat "$t/tr.txt"; no "traps (exit $rc2)"
++    fi
++else
++    no "traps (compile/materialize)"
++fi
++
++# fcntl(-1, 1785, struct *) spawns a program in the core without copying the
++# parent: bad pointers, bad descriptors, descriptor and pipe references, CLOEXEC,
++# signals before the child's first turn, chdir, a parent that exits first, and the
++# same with --heap-grows (-O1, copy-stack)
++sp_ok=1
++if $LCC "$here/spawn.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/sp.elf" &&
++   $WASMMAT "$t/sp.elf" -o "$t/sp.wasm" --copy-stack &&
++   $LCC "$here/spawn.c" "$t/wasm_libc_grow.o" "$t/libpy.a" -o "$t/sp_grow.elf" &&
++   $PY "$top/tools/wasmmat.py" -O1 --copy-stack --heap-grows "$t/sp_grow.elf" -o "$t/sp_grow.wasm"; then
++    mkdir -p "$t/sdir"
++    printf '#!/bin/sh\necho child-ran\n' > "$t/sdir/child"
++    chmod +x "$t/sdir/child"
++    rc=0; WASMGEN_PROGDIR="$t/wbuild" run_wasm "$t/sp.wasm" "$t/sdir" > "$t/sp.txt" 2>&1 || rc=$?
++    if [ "$rc" != 0 ] || ! grep -q '^spawn ok$' "$t/sp.txt"; then sp_ok=0; fi
++    rc=0; WASMGEN_PROGDIR="$t/wbuild" run_wasm "$t/sp.wasm" --orphan > "$t/sp_or.txt" 2>&1 || rc=$?
++    if [ "$rc" != 0 ] || [ "$(cat "$t/sp_or.txt")" != orphan ]; then sp_ok=0; fi
++    rc=0; WASMGEN_PROGDIR="$t/wbuild" run_wasm "$t/sp_grow.wasm" "$t/sdir" > "$t/sp_grow.txt" 2>&1 || rc=$?
++    if [ "$rc" != 0 ] || ! grep -q '^spawn ok$' "$t/sp_grow.txt"; then sp_ok=0; fi
++    if [ $sp_ok = 1 ]; then
++        ok "spawn: fcntl(-1,1785), EFAULT, bad fd, fd refs, CLOEXEC, signals before first turn, chdir, orphan, heap-grows"
++    else
++        cat "$t/sp.txt" "$t/sp_or.txt" "$t/sp_grow.txt"; no "spawn"
++    fi
++else
++    no "spawn (compile/materialize)"
++fi
++
+ # volatile: every access in the IR (behavior; the source-level check is pymat's)
+ if $CC -w "$here/volatile.c" -o "$t/vol_ref" &&
+    $LCC "$here/volatile.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/vol.elf" &&
+diff --git a/tests/pygen/spawn.c b/tests/pygen/spawn.c
+new file mode 100644
+index 0000000..adbfbf7
+--- /dev/null
++++ b/tests/pygen/spawn.c
+@@ -0,0 +1,257 @@
++/* fcntl(-1, 1785, struct *) spawns a program in the core: the same work as
++   fork+exec without copying the parent's memory (2-spawn.patch, vovach777/vos.js
++   a7de997).  The struct is described in tools/wasmcore.js, spawnProcess.  Also
++   checks that a bad pointer gives EFAULT and that chdir changes the cwd of exec. */
++#include <errno.h>
++#include <fcntl.h>
++#include <signal.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++static int fails;
++
++static int spawn_raw(const char **files, const char **argv, const char *cwd,
++                      int (*fds)[2], int nf, int errw)
++{
++    static const char *const txt[3] = {"fd %x", "cwd %x", "exec %x"};
++    long long v[12] = {
++        (long long)files, (long long)argv, 0, (long long)cwd,
++        (long long)fds, nf, 1, -1, -1, 0, errw, (long long)txt
++    };
++    return fcntl(-1, 1785, v);
++}
++
++static int read_all(int fd, char *buf, int cap)
++{
++    int n = 0, r;
++    while (n < cap - 1 && (r = read(fd, buf + n, cap - 1 - n)) > 0) n += r;
++    buf[n] = 0;
++    return n;
++}
++
++static void run_case(const char *name, const char **files, const char **argv, const char *cwd,
++                      int want_exit, const char *want_out, const char *want_err)
++{
++    int out[2], errp[2], st = 0, pid;
++    char ob[512], eb[512];
++    if (pipe(out) != 0 || pipe(errp) != 0) { printf("FAIL %s: pipe\n", name); fails++; return; }
++    fcntl(errp[1], F_SETFD, FD_CLOEXEC);
++    int fds[2] = {out[1], 1};
++    pid = spawn_raw(files, argv, cwd, &fds, 1, errp[1]);
++    close(out[1]);
++    close(errp[1]);
++    if (pid < 0) {
++        printf("FAIL %s: spawn errno %d\n", name, errno);
++        fails++;
++        close(out[0]); close(errp[0]);
++        return;
++    }
++    read_all(errp[0], eb, sizeof eb);
++    read_all(out[0], ob, sizeof ob);
++    waitpid(pid, &st, 0);
++    close(out[0]); close(errp[0]);
++    if (!WIFEXITED(st) || WEXITSTATUS(st) != want_exit ||
++        strcmp(ob, want_out) != 0 || strcmp(eb, want_err) != 0) {
++        printf("FAIL %s: status %d out [%s] err [%s], wanted exit %d out [%s] err [%s]\n",
++               name, WIFEXITED(st) ? WEXITSTATUS(st) : -1, ob, eb,
++               want_exit, want_out, want_err);
++        fails++;
++    }
++}
++
++int main(int argc, char **argv)
++{
++    static const char *sh[] = {"/bin/sh", 0};
++    static const char *nope[] = {"/nope/x", 0};
++    static const char *sh2[] = {"/nope/x", "/bin/sh", 0};
++    static const char *a_hello[] = {"/bin/sh", "-c", "printf hello; exit 3", 0};
++    static const char *a_fallback[] = {"/bin/sh", "-c", "echo fallback", 0};
++    static const char *a_nope[] = {"/bin/sh", "-c", "echo nope", 0};
++    static const char *rel[] = {"./child", 0};
++    int st = 0, pid, fd, i;
++    char eb[256];
++
++    run_case("exec, output and exit status", sh, a_hello, 0, 3, "hello", "");
++    run_case("first missing name falls back to the next", sh2, a_fallback, 0, 0, "fallback\n", "");
++    run_case("bad cwd is reported in err_fd", sh, a_nope, "/no/such/dir", 255, "", "cwd 2");
++
++    {
++        int out[2], errp[2];
++        int fds[2];
++        char ob[64];
++        pipe(out); pipe(errp);
++        fcntl(errp[1], F_SETFD, FD_CLOEXEC);
++        fd = open("/dev/null", O_RDONLY);
++        close(fd);
++        fds[0] = fd; fds[1] = 1;
++        pid = spawn_raw(sh, a_nope, 0, &fds, 1, errp[1]);
++        close(out[1]); close(errp[1]);
++        read_all(errp[0], eb, sizeof eb);
++        read_all(out[0], ob, sizeof ob);
++        waitpid(pid, &st, 0);
++        close(out[0]); close(errp[0]);
++        if (!WIFEXITED(st) || WEXITSTATUS(st) != 255 ||
++            strcmp(ob, "") != 0 || strcmp(eb, "fd 9") != 0) {
++            printf("FAIL bad descriptor: status %d out [%s] err [%s]\n",
++                   WIFEXITED(st) ? WEXITSTATUS(st) : -1, ob, eb);
++            fails++;
++        }
++    }
++
++    errno = 0;
++    if (fcntl(-1, 1785, 0) != -1 || errno != EFAULT) {
++        printf("FAIL null struct pointer: errno %d\n", errno);
++        fails++;
++    }
++    errno = 0;
++    if (fcntl(-1, 1785, (void *)-1) != -1 || errno != EFAULT) {
++        printf("FAIL bad struct pointer: errno %d\n", errno);
++        fails++;
++    }
++    {
++        static const char *const txt[3] = {"fd %x", "cwd %x", "exec %x"};
++        long long v[12] = {
++            (long long)0x7f000000LL, (long long)a_nope, 0, 0, 0, 0, 1, -1, -1, 0, -1, (long long)txt
++        };
++        errno = 0;
++        if (fcntl(-1, 1785, v) != -1 || errno != EFAULT) {
++            printf("FAIL bad files pointer: errno %d\n", errno);
++            fails++;
++        }
++    }
++
++    /* a failed spawn lets go of the descriptors it took */
++    {
++        int p[2], out[2], errp[2], fds[2];
++        char ob[64], pb[64];
++        pipe(p); pipe(out); pipe(errp);
++        fcntl(p[0], F_SETFL, O_NONBLOCK);
++        fcntl(errp[1], F_SETFD, FD_CLOEXEC);
++        fds[0] = p[1]; fds[1] = 3;
++        pid = spawn_raw(sh, a_nope, "/no/such/dir", &fds, 1, errp[1]);
++        close(out[1]); close(errp[1]);
++        read_all(errp[0], eb, sizeof eb);
++        read_all(out[0], ob, sizeof ob);
++        waitpid(pid, &st, 0);
++        close(p[1]);
++        if (!WIFEXITED(st) || WEXITSTATUS(st) != 255 || strcmp(eb, "cwd 2") != 0 ||
++            read(p[0], pb, sizeof pb) != 0) {
++            printf("FAIL failed spawn kept a descriptor: status %d err [%s]\n",
++                   WIFEXITED(st) ? WEXITSTATUS(st) : -1, eb);
++            fails++;
++        }
++        close(p[0]); close(out[0]); close(errp[0]);
++    }
++
++    /* a descriptor put under a new number loses CLOEXEC */
++    {
++        int p[2], out[2], errp[2], fds[2];
++        char ob[64], pb[64];
++        static const char *a_write[] = {"/bin/sh", "-c", "printf hi >&3", 0};
++        pipe(p); pipe(out); pipe(errp);
++        fcntl(p[1], F_SETFD, FD_CLOEXEC);
++        fcntl(errp[1], F_SETFD, FD_CLOEXEC);
++        fds[0] = p[1]; fds[1] = 3;
++        pid = spawn_raw(sh, a_write, 0, &fds, 1, errp[1]);
++        close(p[1]); close(out[1]); close(errp[1]);
++        read_all(errp[0], eb, sizeof eb);
++        read_all(out[0], ob, sizeof ob);
++        read_all(p[0], pb, sizeof pb);
++        waitpid(pid, &st, 0);
++        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0 || strcmp(eb, "") != 0 ||
++            strcmp(ob, "") != 0 || strcmp(pb, "hi") != 0) {
++            printf("FAIL cloexec on a mapped fd: status %d out [%s] err [%s] extra [%s]\n",
++                   WIFEXITED(st) ? WEXITSTATUS(st) : -1, ob, eb, pb);
++            fails++;
++        }
++        close(p[0]); close(out[0]); close(errp[0]);
++    }
++
++    /* a signal sent before the child's first turn ends it before exec */
++    {
++        int sigs[2] = { SIGKILL, SIGINT }, k;
++        static const char *a_ran[] = {"/bin/sh", "-c", "printf ran", 0};
++        for (k = 0; k < 2; k++) {
++            int out[2], errp[2], fds[2];
++            char ob[64];
++            pipe(out); pipe(errp);
++            fcntl(errp[1], F_SETFD, FD_CLOEXEC);
++            fds[0] = out[1]; fds[1] = 1;
++            pid = spawn_raw(sh, a_ran, 0, &fds, 1, errp[1]);
++            close(out[1]); close(errp[1]);
++            if (kill(pid, sigs[k]) != 0) {
++                printf("FAIL kill %d before first turn: errno %d\n", sigs[k], errno);
++                fails++;
++            }
++            waitpid(pid, &st, 0);
++            read_all(out[0], ob, sizeof ob);
++            read_all(errp[0], eb, sizeof eb);
++            if (!WIFSIGNALED(st) || WTERMSIG(st) != sigs[k] ||
++                strcmp(ob, "") != 0 || strcmp(eb, "") != 0) {
++                printf("FAIL signal %d before first turn: status %d out [%s] err [%s]\n",
++                       sigs[k], WIFSIGNALED(st) ? WTERMSIG(st) : WEXITSTATUS(st), ob, eb);
++                fails++;
++            }
++            close(out[0]); close(errp[0]);
++        }
++    }
++
++    /* the parent exits right away; the child still runs to completion */
++    if (argc > 1 && strcmp(argv[1], "--orphan") == 0) {
++        int errp[2];
++        static const char *a_orphan[] = {"/bin/sh", "-c", "printf orphan", 0};
++        pipe(errp);
++        fcntl(errp[1], F_SETFD, FD_CLOEXEC);
++        pid = spawn_raw(sh, a_orphan, 0, 0, 0, errp[1]);
++        close(errp[1]);
++        if (pid < 0) { printf("FAIL orphan spawn: errno %d\n", errno); return 1; }
++        read_all(errp[0], eb, sizeof eb);
++        close(errp[0]);
++        if (strcmp(eb, "") != 0) { printf("FAIL orphan err [%s]\n", eb); return 1; }
++        return 0;
++    }
++
++    if (argc > 1) {
++        if (chdir(argv[1]) != 0) {
++            printf("FAIL chdir %s: errno %d\n", argv[1], errno);
++            fails++;
++        } else {
++            run_case("chdir then spawn a relative name", rel, rel, 0, 0, "child-ran\n", "");
++        }
++    }
++
++    /* failed spawns must not leak descriptors or pipes: 100 of them, then the
++       last writer of a pipe is gone and reading gives end of file */
++    {
++        int p[2];
++        char b[8];
++        pipe(p);
++        fcntl(p[0], F_SETFL, O_NONBLOCK);
++        for (i = 0; i < 100; i++) {
++            int e[2];
++            pipe(e);
++            fcntl(e[1], F_SETFD, FD_CLOEXEC);
++            pid = spawn_raw(sh, a_nope, "/no/such/dir", 0, 0, e[1]);
++            close(e[1]);
++            read_all(e[0], eb, sizeof eb);
++            close(e[0]);
++            waitpid(pid, &st, 0);
++            if (!WIFEXITED(st) || WEXITSTATUS(st) != 255) {
++                printf("FAIL leak loop %d: status %d\n", i, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
++                fails++;
++                break;
++            }
++        }
++        close(p[1]);
++        if (read(p[0], b, sizeof b) != 0) {
++            printf("FAIL pipe still has a writer after failed spawns\n");
++            fails++;
++        }
++        close(p[0]);
++    }
++
++    if (!fails) printf("spawn ok\n");
++    return fails ? 1 : 0;
++}
+diff --git a/tests/pygen/traps.c b/tests/pygen/traps.c
+new file mode 100644
+index 0000000..6402a6c
+--- /dev/null
++++ b/tests/pygen/traps.c
+@@ -0,0 +1,61 @@
++/* A trap of wasm is a signal of one program: a parent sees it in waitpid as
++   SIGFPE (division by zero), SIGILL (unreachable) and SIGSEGV (stack).
++   A trap inside a signal handler, in a forked child and in a program with atexit
++   also ends only that process, and atexit is not run, as for any signal. */
++#include <signal.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <sys/wait.h>
++
++static int fail;
++static int zero(void) { volatile int z = 0; return 1 / z; }
++__attribute__((noreturn)) static void noreturn_back(void) { }
++static int deep(int n) { volatile char b[256]; b[0] = (char)n; return n <= 0 ? b[0] : deep(n + 1) + b[0]; }
++static void on_usr(int s) { (void)s; zero(); }
++static void atexit_marker(void) { if (write(2, "ATEXIT-RAN\n", 11) < 0) _exit(98); }
++
++static void check(const char *name, int kind, int want, int no_marker)
++{
++    int p[2], st = 0, pid, n = 0;
++    char b[32];
++    if (no_marker) pipe(p);
++    pid = fork();
++    if (pid == 0) {
++        if (no_marker) { close(p[0]); dup2(p[1], 2); close(p[1]); }
++        if (kind == 0) zero();
++        if (kind == 1) noreturn_back();
++        if (kind == 2) deep(1);
++        if (kind == 3) { signal(SIGUSR1, on_usr); kill(getpid(), SIGUSR1); }
++        if (kind == 4) { atexit(atexit_marker); zero(); }
++        _exit(99);
++    }
++    if (no_marker) {
++        close(p[1]);
++        n = read(p[0], b, sizeof b);
++        close(p[0]);
++    }
++    waitpid(pid, &st, 0);
++    if (!WIFSIGNALED(st) || WTERMSIG(st) != want) {
++        printf("FAIL %s: %s %d, wanted signal %d\n", name,
++               WIFSIGNALED(st) ? "signal" : "exit",
++               WIFSIGNALED(st) ? WTERMSIG(st) : WEXITSTATUS(st), want);
++        fail = 1;
++    }
++    if (no_marker && (n != 0 || memcmp(b, "ATEXIT-RAN", 10) == 0)) {
++        printf("FAIL %s: atexit ran or stderr not empty (%d bytes)\n", name, n);
++        fail = 1;
++    }
++}
++
++int main(void)
++{
++    check("division by zero", 0, SIGFPE, 0);
++    check("unreachable", 1, SIGILL, 0);
++    check("stack overflow", 2, SIGSEGV, 0);
++    check("trap in signal handler", 3, SIGFPE, 0);
++    check("trap with atexit", 4, SIGFPE, 1);
++    if (!fail) printf("traps ok\n");
++    return fail;
++}
+diff --git a/tools/build_wasm.sh b/tools/build_wasm.sh
+index 1686037..f9e7ee5 100755
+--- a/tools/build_wasm.sh
++++ b/tools/build_wasm.sh
+@@ -13,7 +13,9 @@
+ # comparison).  Source tarballs are taken from build/src (override BUILD_SRC).
+ # Everything is compiled with this tree's py-tcc and wasm_libc.c; wasm_libc.o is
+ # linked before libpy.a so a program's own strong definitions win over the weak
+-# library ones.
++# library ones.  busybox and tinycc use wasm_libc_grow.o (-DHEAP_GROWS) and
++# wasmmat --heap-grows: their C heap grows with memory.grow instead of claiming
++# 64 MiB of linear memory up front.
+ set -eu
+ here=$(cd "$(dirname "$0")" && pwd)
+ top=$(cd "$here/.." && pwd)
+@@ -35,13 +37,15 @@ OBJ=$OUT/.obj
+ mkdir -p "$OBJ"
+ LIBPY_A=$OBJ/libpy.a
+ WASM_LIBC_O=$OBJ/wasm_libc.o
++WASM_LIBC_GROW_O=$OBJ/wasm_libc_grow.o
+ 
+ say() { echo "== $*"; }
+ need() { [ -f "$1" ] || { echo "missing $1" >&2; exit 1; }; }
+ 
+-say "libpy.a and wasm_libc.o"
++say "libpy.a, wasm_libc.o and wasm_libc_grow.o"
+ $PY "$top/tools/pycabi.py" -o "$LIBPY_A"
+ "$top/py-tcc" -c -w "$top/lib/wasm/wasm_libc.c" -o "$WASM_LIBC_O"
++"$top/py-tcc" -c -w -DHEAP_GROWS "$top/lib/wasm/wasm_libc.c" -o "$WASM_LIBC_GROW_O"
+ 
+ materialize() {
+     # $1 = ELF with pygen IR, $2 = output wasm
+@@ -120,16 +124,17 @@ EOF
+         cc_bb -Dhidden= -I"$M/src/regex" -c "$f" -o "$O/port_$(basename "$f" .c).o"
+     done
+     "$top/py-tcc" -ar rcs "$B/all.a" "$O"/*.o
+-    "$top/py-tcc" -w -nostdlib "$O/appletlib.o" "$O/port_port.o" "$B/all.a" "$WASM_LIBC_O" "$LIBPY_A" -o "$B/busybox.elf"
+-    # busybox's shell forks/execs/waits, which needs the copyable stack
+-    PYTHONHASHSEED=0 $PY "$top/tools/wasmmat.py" $WASMFLAGS "$B/busybox.elf" -o "$OUT/busybox.wasm" --copy-stack
++    "$top/py-tcc" -w -nostdlib "$O/appletlib.o" "$O/port_port.o" "$B/all.a" "$WASM_LIBC_GROW_O" "$LIBPY_A" -o "$B/busybox.elf"
++    # busybox's shell forks/execs/waits, which needs the copyable stack; its C
++    # heap grows with memory.grow (--heap-grows) instead of claiming 64 MiB up front
++    PYTHONHASHSEED=0 $PY "$top/tools/wasmmat.py" $WASMFLAGS "$B/busybox.elf" -o "$OUT/busybox.wasm" --copy-stack --heap-grows
+ }
+ 
+ build_busybox_yield() {
+     say "busybox-yield"
+     [ -f "$OUT/busybox-build/busybox.elf" ] || build_busybox
+     PYTHONHASHSEED=0 $PY "$top/tools/wasmmat.py" $WASMFLAGS "$OUT/busybox-build/busybox.elf" \
+-        -o "$OUT/busybox_yield.wasm" --copy-stack --yield-loops "${WASM_YIELD_LOOPS:-100000}"
++        -o "$OUT/busybox_yield.wasm" --copy-stack --heap-grows --yield-loops "${WASM_YIELD_LOOPS:-100000}"
+ }
+ 
+ build_ffmpeg() {
+@@ -186,8 +191,8 @@ build_tinycc() {
+     B=$OUT/tinycc-build
+     mkdir -p "$B"
+     "$PYCC" -I"$top" -DTCC_TARGET_PY '-DCONFIG_TCCDIR="/usr/lib/tcc"' -DCONFIG_TCC_STATIC -DCONFIG_TCC_SEMLOCK=0 \
+-        -DCONFIG_TCC_BACKTRACE=0 "$top/tcc.c" "$WASM_LIBC_O" "$LIBPY_A" -o "$B/tcc.elf"
+-    materialize "$B/tcc.elf" "$OUT/tcc.wasm"
++        -DCONFIG_TCC_BACKTRACE=0 "$top/tcc.c" "$WASM_LIBC_GROW_O" "$LIBPY_A" -o "$B/tcc.elf"
++    PYTHONHASHSEED=0 $PY "$top/tools/wasmmat.py" $WASMFLAGS "$B/tcc.elf" -o "$OUT/tcc.wasm" --heap-grows
+ }
+ 
+ for p in "$@"; do
+diff --git a/tools/wasmcore.js b/tools/wasmcore.js
+index 1848acc..969b3cc 100644
+--- a/tools/wasmcore.js
++++ b/tools/wasmcore.js
+@@ -36,6 +36,11 @@ class Bytes extends Uint8Array {
+       return new Bytes(v.buffer, v.byteOffset || 0, v.byteLength);
+     return new Bytes(v || 0);
+   }
++  static view(v) {
++    if (v instanceof Uint8Array) return v;
++    if (v instanceof ArrayBuffer) return new Uint8Array(v);
++    return Bytes.from(v);
++  }
+   static alloc(n, fill) {
+     const b = new Bytes(n | 0);
+     if (fill !== undefined) b.fill(fill);
+@@ -318,8 +323,17 @@ function create(host, options) {
+   // scratch arena above the module's initial memory (its stack is below that)
+   let scratchBase = meta.memory_pages * 65536;
+   let scratchOff = 0;
++  function coreEndLimit() {
++    return meta && meta.core_end ? Number(meta.core_end) : 0;
++  }
+   function alloc(n) {
+     n = (n + 7) & ~7;
++    const ce = coreEndLimit();
++    if (ce && scratchBase + scratchOff + n > ce) {
++      const e = new Error('ENOMEM');
++      e.code = 'ENOMEM';
++      throw e;
++    }
+     if (scratchBase + scratchOff + n > memory.buffer.byteLength) {
+       const have = memory.buffer.byteLength - scratchBase;
+       const need = Math.ceil((scratchOff + n - have) / 65536);
+@@ -369,6 +383,13 @@ function create(host, options) {
+     }
+     return arr;
+   }
++  function readEnv(ptr) {     // the array of execve; NULL: what the process has
++    if (!Number(ptr)) return new Map(env);
++    return new Map(readPtrArray(ptr).map((s) => {
++      const i = s.indexOf('=');
++      return i < 0 ? [s, ''] : [s.slice(0, i), s.slice(i + 1)];
++    }));
++  }
+   function writeI32(addr, v) {
+     new DataView(memory.buffer).setInt32(Number(addr), v, true);
+   }
+@@ -382,6 +403,7 @@ function create(host, options) {
+   let fdFlags = new Map();
+   let mmapMaps = new Map();
+   let dirState = new Map();
++  let dirFree = [];   // scratch addresses of closed directories, reused by opendir
+   let cwd = '/';
+   let env = new Map();
+   function errnoOf(e) {
+@@ -395,7 +417,7 @@ function create(host, options) {
+     if (eOrCode === HOST_SUSPEND) throw eOrCode;
+     const code = typeof eOrCode === 'number' ? eOrCode : errnoOf(eOrCode);
+     lastErrno = code;
+-    writeI32(errnoAddr, code);
++    if (memory) writeI32(errnoAddr, code);   // none yet between spawn and its exec
+     return -1;
+   }
+ 
+@@ -1232,7 +1254,7 @@ function create(host, options) {
+           const rp = resolvePath(readCStr(p));
+           const st = hcall(currentProc, 'stat', rp);
+           if (!isDir(st)) { setErrno(20); return -1; }
+-          cwd = rp;
++          cwd = proc.cwd = rp;
+           return 0;
+         } catch (e) { if (e === HOST_SUSPEND) throw e; return setErrno(e); }
+       };
+@@ -1345,13 +1367,7 @@ function create(host, options) {
+       };
+       case 'execve': return (pPath, argvPtr, envpPtr) => {
+         const argv = readPtrArray(argvPtr);
+-        const envMap = Number(envpPtr)
+-          ? new Map(readPtrArray(envpPtr).map((s) => {
+-              const i = s.indexOf('=');
+-              return i < 0 ? [s, ''] : [s.slice(0, i), s.slice(i + 1)];
+-            }))
+-          : new Map(env);
+-        return startExec(proc, readCStr(pPath), argv, envMap);
++        return startExec(proc, readCStr(pPath), argv, readEnv(envpPtr));
+       };
+       case 'execv': return (pPath, argvPtr) => {
+         return startExec(proc, readCStr(pPath), readPtrArray(argvPtr), new Map(env));
+@@ -1757,26 +1773,55 @@ function create(host, options) {
+         const anonymous = fl & 0x20;
+         if (len === 0 || (of & 4095) || (fl & 0x10) || ![1, 2].includes(fl & 3)) { setErrno(22); return -1n; }
+         if (!anonymous && (fl & 1)) { setErrno(19); return -1n; }
+-        const size = Math.ceil(len / 4096) * 4096;
+-        const raw = alloc(size + 4096);
+-        const p = Math.ceil(raw / 4096) * 4096;
+-        writeBytes(p, Bytes.alloc(size));
++        // Check the descriptor and read the file before taking memory: a bad
++        // descriptor or a failed read must not leave a mapping behind.
++        let content = null;
+         if (!anonymous) {
++          const obj = fileFd(Number(fd));
++          if (!obj) { setErrno(fdTable.has(Number(fd)) ? 29 : 9); return -1n; }
+           try {
+-            const obj = fileFd(Number(fd));
+-            if (!obj) { setErrno(fdTable.has(Number(fd)) ? 29 : 9); return -1n; }
+             const b = Bytes.alloc(len);
+             const got = hcall(currentProc, 'read', obj.nodeFd, b, 0, len, of);
+-            if (got > 0) writeBytes(p, b.subarray(0, got));
++            if (got < 0n) return -1n;
++            if (got > 0) content = b.subarray(0, Number(got));
+           } catch (e) { if (e === HOST_SUSPEND) throw e; setErrno(e); return -1n; }
+         }
+-        mmapMaps.set(p, size);
++        const size = Math.ceil(len / 4096) * 4096;
++        const mapped = !!coreEndLimit();
++        let raw = null, p;
++        try {
++          if (mapped) {
++            // The host scratch arena is bounded by core_end; take the mapping
++            // from the program's own malloc so a growing C heap cannot collide.
++            if (!exp || typeof exp.malloc !== 'function') { setErrno(12); return -1n; }
++            raw = Number(exp.malloc(BigInt(size + 4096)));
++            if (!raw) { setErrno(12); return -1n; }
++          } else {
++            raw = alloc(size + 4096);
++          }
++          p = Math.ceil(raw / 4096) * 4096;
++          writeBytes(p, Bytes.alloc(size));
++          if (content) writeBytes(p, content);
++        } catch (e) {
++          if (mapped && raw && exp && typeof exp.free === 'function') {
++            try { exp.free(BigInt(raw)); } catch (e2) { if (e2 === HOST_SUSPEND) throw e2; }
++          }
++          if (e === HOST_SUSPEND) throw e;
++          setErrno(e);
++          return -1n;
++        }
++        mmapMaps.set(p, mapped ? { size, raw } : size);
+         return BigInt(p);
+       };
+       case 'munmap': return (addr, n) => {
+         const p = Number(addr), size = Math.ceil(Number(n) / 4096) * 4096;
+-        if (mmapMaps.get(p) !== size) { setErrno(22); return -1; }
++        const m = mmapMaps.get(p);
++        const msize = typeof m === 'object' && m !== null ? m.size : m;
++        if (msize !== size) { setErrno(22); return -1; }
+         mmapMaps.delete(p);
++        if (typeof m === 'object' && m !== null && exp && typeof exp.free === 'function') {
++          try { exp.free(BigInt(m.raw)); } catch (e) { if (e === HOST_SUSPEND) throw e; }
++        }
+         return 0;
+       };
+       case 'ftruncate': return (fd, n) => {
+@@ -1893,6 +1938,7 @@ function create(host, options) {
+           terminal.flush(Number(arg));
+           return 0;
+         }
++        if (c === 1785) return spawnProcess(proc, Number(arg));
+         if (f < 0 || !fdTable.has(f)) { setErrno(9); return -1; }
+         if (c === 5 || c === 6 || c === 7) {   // F_GETLK/F_SETLK/F_SETLKW
+           const ptr = Number(arg);
+@@ -2015,7 +2061,7 @@ function create(host, options) {
+       case 'opendir': return (p) => {
+         try {
+           const ents = hcall(currentProc, 'readdir', resolvePathBuf(p));
+-          const addr = alloc(280);
++          const addr = dirFree.length ? dirFree.pop() : alloc(280);
+           dirState.set(addr, { ents, pos: 0, addr });
+           return BigInt(addr);
+         } catch (e) { if (e === HOST_SUSPEND) throw e; setErrno(e); return 0n; }
+@@ -2048,7 +2094,9 @@ function create(host, options) {
+         return BigInt(st.addr);
+       };
+       case 'closedir': return (dir) => {
+-        if (!dirState.delete(Number(dir))) { setErrno(22); return -1; }
++        const addr = Number(dir);
++        if (!dirState.delete(addr)) { setErrno(22); return -1; }
++        dirFree.push(addr);
+         return 0;
+       };
+       case 'mkstemp': return (tmpl) => {
+@@ -2165,10 +2213,10 @@ function create(host, options) {
+     if (bytesOpt && bytesOpt === options.rootBytes) return rootModule;
+     const key = bytesOpt ? (String(filePath) + ':' + bytesOpt.length) : real;
+     if (progCache.has(key)) return progCache.get(key);
+-    const bytes = bytesOpt
+-      ? Bytes.from(bytesOpt)
+-      : Bytes.from(hcall(currentProc, 'readFile', real));
+-    const rec = { bytes, meta: readMeta(bytes), module: new WebAssembly.Module(bytes), name: real };
++    const bytes = Bytes.view(bytesOpt
++      ? bytesOpt
++      : hcall(currentProc, 'readFile', real));
++    const rec = { meta: readMeta(bytes), module: new WebAssembly.Module(bytes), name: real };
+     progCache.set(key, rec);
+     return rec;
+   }
+@@ -2201,7 +2249,7 @@ function create(host, options) {
+   function saveRuntime(p) {
+     p.rt = {
+       meta, memory, exp, scratchBase, scratchOff, errnoAddr, lastErrno, ctimePtr,
+-      fdFlags, mmapMaps, dirState, fdTable, popenFds, nextPopenFd,
++      fdFlags, mmapMaps, dirState, dirFree, fdTable, popenFds, nextPopenFd,
+       sigActions, nodeSigHandlers, sigMask, sigPending, signalDeliveryDepth, sjLive, sjLast,
+       atexitFns, strerrorCache, envPtrs, procUmask, cwd, env, addrToName
+     };
+@@ -2211,7 +2259,7 @@ function create(host, options) {
+     meta = rt.meta; memory = rt.memory; exp = rt.exp;
+     scratchBase = rt.scratchBase; scratchOff = rt.scratchOff;
+     errnoAddr = rt.errnoAddr; lastErrno = rt.lastErrno; ctimePtr = rt.ctimePtr;
+-    fdFlags = rt.fdFlags; mmapMaps = rt.mmapMaps; dirState = rt.dirState;
++    fdFlags = rt.fdFlags; mmapMaps = rt.mmapMaps; dirState = rt.dirState; dirFree = rt.dirFree;
+     fdTable = rt.fdTable; popenFds = rt.popenFds; nextPopenFd = rt.nextPopenFd;
+     sigActions = rt.sigActions; nodeSigHandlers = rt.nodeSigHandlers;
+     sigMask = rt.sigMask; sigPending = rt.sigPending;
+@@ -2259,6 +2307,7 @@ function create(host, options) {
+     fdFlags = opts.fdFlags ? new Map(opts.fdFlags) : new Map();
+     mmapMaps = new Map();
+     dirState = new Map();
++    dirFree = [];
+     cwd = opts.cwd || '/';
+     env = new Map(envMap || []);
+     fdTable = new Map();
+@@ -2367,8 +2416,8 @@ function create(host, options) {
+       let hit = elfCache.get(abs);
+       if (!hit || hit.bytes !== bytes) {
+         if (hit) dropPool(hit.rec);
+-        const own = Bytes.from(bytes);
+-        hit = { bytes, rec: { bytes: own, meta: readMeta(own), module: new WebAssembly.Module(own), name: abs } };
++        const view = Bytes.view(bytes);
++        hit = { bytes, rec: { meta: readMeta(view), module: new WebAssembly.Module(view), name: abs } };
+       }
+       elfCache.delete(abs);
+       elfCache.set(abs, hit);
+@@ -2432,6 +2481,132 @@ function create(host, options) {
+     p.suspend('execing');
+     return 0;
+   }
++  // fork and exec in one call: fcntl(-1, 1785, struct *), -1 in a core that does
++  // not have it.  The parent's memory is neither copied nor unwound: the child is
++  // a process without an instance, it takes its descriptors at once and does the
++  // rest on its first turn (runSpawn), where a program that has to be fetched may
++  // keep it waiting.  The struct, 8 bytes for each field:
++  //    0 files: char *[], the names to try one after another, NULL at the end
++  //    8 argv, 16 envp (NULL: the environment that the core knows), 24 cwd or NULL
++  //   32 int (*fds)[2], 40 their number: { from, to } puts the parent's `from` under
++  //      `to`, { from, -1 } closes it.  `from` is always the parent's number, so no
++  //      order can spoil it; of two with one `to` the later wins.  `to` loses CLOEXEC
++  //   48 flags, 1: close the others from 3 up, but for err_fd
++  //   56 umask or -1, 64 process group (0: a new one) or -1
++  //   72 signals that are not ignored any more, a bit for each
++  //   80 err_fd, 88 char *[3]: what to write there when a descriptor, cwd or exec
++  //      fails, with %x for errno.  The child then exits with 255.  exec closes
++  //      err_fd by its CLOEXEC, so an empty end of file says that it worked
++  function spawnProcess(p, ptr) {
++    const memSize = memory.buffer.byteLength;
++    if (!(ptr > 0 && ptr + 96 <= memSize)) { setErrno(14); return -1; }   // EFAULT
++    const dv = new DataView(memory.buffer);
++    const num = (at) => Number(dv.getBigInt64(ptr + at, true));
++    const readStr = (a) => {
++      if (a === 0) return '';
++      if (!(a > 0 && a < memSize)) return null;
++      const u8 = new Uint8Array(memory.buffer, a, memSize - a);
++      const z = u8.indexOf(0);
++      return z < 0 ? null : utf8Decode(u8.subarray(0, z));
++    };
++    const readStrings = (a) => {
++      if (!(a > 0 && a + 8 <= memSize)) return null;
++      const out = [];
++      const adv = new DataView(memory.buffer);
++      for (let at = a; at + 8 <= memSize; at += 8) {
++        const v = adv.getBigUint64(at, true);
++        if (v === 0n) return out;
++        if (v > BigInt(memSize - 1)) return null;
++        const s = readStr(Number(v));
++        if (s === null) return null;
++        out.push(s);
++      }
++      return null;
++    };
++    const filesPtr = num(0), argvPtr = num(8), envPtr = num(16), cwdPtr = num(24);
++    const fdsPtr = num(32), nfds = num(40), textsPtr = num(88);
++    const fileList = readStrings(filesPtr);
++    const argvList = readStrings(argvPtr);
++    const envList = envPtr ? readStrings(envPtr) : null;
++    const cwdStr = cwdPtr ? readStr(cwdPtr) : null;
++    if (fileList === null || argvList === null || (envPtr && envList === null)
++        || (cwdPtr && cwdStr === null)
++        || !Number.isSafeInteger(nfds) || nfds < 0 || nfds > Math.floor(memSize / 8)
++        || (nfds > 0 && (fdsPtr <= 0 || fdsPtr + nfds * 8 > memSize))
++        || !(textsPtr > 0 && textsPtr + 24 <= memSize)) { setErrno(14); return -1; }
++    const textList = [0, 8, 16].map((at) => {
++      const a = Number(dv.getBigUint64(textsPtr + at, true));
++      return a === 0 ? '' : readStr(a);
++    });
++    if (textList.some((s) => s === null)) { setErrno(14); return -1; }
++    const errFd = num(80), closeOthers = !!(num(48) & 1), mask = num(56), group = num(64);
++    const files = new Map(), flags = new Map();
++    for (const [fd, obj] of fdTable) {
++      if (popenFds.has(fd) || (closeOthers && fd > 2 && fd !== errFd)) continue;
++      files.set(fd, obj);
++      if (fdFlags.has(fd)) flags.set(fd, fdFlags.get(fd));
++    }
++    let bad = 0;
++    for (let i = 0, at = fdsPtr; i < nfds; i++, at += 8) {
++      const from = dv.getInt32(at, true), to = dv.getInt32(at + 4, true);
++      if (!fdTable.has(from)) { bad = 9; continue; }
++      if (to < 0) files.delete(from); else files.set(to, fdTable.get(from));
++      flags.delete(to < 0 ? from : to);
++    }
++    for (const obj of files.values()) obj.refs++;
++    const ignored = new Map();
++    for (const [sig, act] of sigActions)
++      if (act.handler === 1n && !(BigInt(num(72)) & sigBit(sig))) ignored.set(sig, act);
++    const child = new Process(sched, sched.allocatePid(), p.pid, p.moduleRec);
++    child.parent = p;
++    child.pgid = group < 0 ? (p.pgid || p.pid) : (group || child.pid);
++    child.cwd = cwd;
++    const spawnEnv = envPtr ? new Map(envList.map((s) => {
++      const i = s.indexOf('=');
++      return i < 0 ? [s, ''] : [s.slice(0, i), s.slice(i + 1)];
++    })) : new Map(env);
++    child.spawn = {
++      files: fileList, argv: argvList, env: spawnEnv,
++      cwd: cwdStr, bad, errno: 0, errFd,
++      texts: textList
++    };
++    child.rt = {
++      meta, memory: null, exp: null, scratchBase: 0, scratchOff: 0, errnoAddr: 0, lastErrno: 0, ctimePtr: 0,
++      fdFlags: flags, mmapMaps: new Map(), dirState: new Map(), dirFree: [], fdTable: files,
++      popenFds: new Map(), nextPopenFd: 1000,
++      sigActions: ignored, nodeSigHandlers: new Map(), sigMask: 0n, sigPending: 0n,
++      sjLive: new Set(), sjLast: 0, atexitFns: [], strerrorCache: new Map(), envPtrs: new Map(),
++      procUmask: mask < 0 ? procUmask : mask & 0o777, cwd, env: new Map(), addrToName: null
++    };
++    sched.addChild(child);
++    return child.pid;
++  }
++  // The child of spawnProcess before its program.  After a host call that was not
++  // ready it comes here again: what is done already is taken out of s.
++  function runSpawn(p) {
++    const s = p.spawn;
++    const fail = (code, text) => {
++      const obj = pipeFd(s.errFd);
++      if (obj) obj.pipe.write(Bytes.from(text.replace('%x', code.toString(16))));
++      sched.finish(p, 255, 0);
++    };
++    if (s.bad) return fail(s.bad, s.texts[0]);
++    if (s.cwd !== null) {
++      const rp = resolvePath(s.cwd);
++      let st;
++      try { st = hcall(p, 'stat', rp); } catch (e) { if (e === HOST_SUSPEND) throw e; return fail(errnoOf(e), s.texts[1]); }
++      if (!isDir(st)) return fail(20, s.texts[1]);
++      cwd = p.cwd = rp;
++      s.cwd = null;
++    }
++    while (s.files.length) {
++      if (startExec(p, s.files[0], s.argv, s.env) === 0) { p.spawn = null; return; }
++      s.files.shift();
++      // the first error is told; that there is no such file, only when there is no other
++      if (!s.errno || s.errno === 2 || s.errno === 20) s.errno = lastErrno;
++    }
++    fail(s.errno || 2, s.texts[2]);
++  }
+   // Send a signal to a wasm process from the host (Ctrl-C).  A handler gets a
+   // pending bit and runs when its runtime is loaded again; the default
+   // disposition terminates the process (the same rules as kill(2) above).
+@@ -2609,7 +2784,7 @@ function create(host, options) {
+       scratchBase: par.scratchBase, scratchOff: par.scratchOff,
+       errnoAddr: par.errnoAddr, lastErrno: par.lastErrno, ctimePtr: par.ctimePtr,
+       fdFlags: new Map(par.fdFlags), mmapMaps: new Map(par.mmapMaps),
+-      dirState: new Map(par.dirState), fdTable: cfd,
++      dirState: new Map(par.dirState), dirFree: par.dirFree.slice(), fdTable: cfd,
+       popenFds: new Map(par.popenFds), nextPopenFd: par.nextPopenFd,
+       sigActions: new Map(par.sigActions), nodeSigHandlers: new Map(),
+       sigMask: par.sigMask, sigPending: par.sigPending,
+@@ -2662,11 +2837,26 @@ function create(host, options) {
+     p.resuming = false;
+     p.status = 'ready';
+   }
++  // A trap of wasm is the fault of one program, like a fault of the processor:
++  // the signal that a parent sees in waitpid.  0: not a trap, an error of the
++  // host.  Engines word the same trap differently: V8, JavaScriptCore, SpiderMonkey.
++  // The frames are gone by now, so a handler of the program is not called.
++  function trapSignal(e) {
++    const m = String(e && e.message);
++    if (e instanceof WebAssembly.RuntimeError) {
++      if (/unreachable/i.test(m)) return 4;                                     // SIGILL
++      if (/divi[ds]|remainder|integer overflow|unrepresentable|trunc|conversion to integer/i.test(m)) return 8;   // SIGFPE
++      return 11;                                                                // SIGSEGV: memory, call_indirect
++    }
++    // the stack of the engine is over
++    return /call stack|too much recursion/i.test(m) ? 11 : 0;
++  }
+   function runProcess(p) {
+     currentProc = p;
+     loadRuntime(p);
+     p.resuming = false;
+     try {
++      if (p.spawn) return runSpawn(p);
+       // deliver signals received while this process was blocked
+       if (!p.fresh && sigPending !== 0n) {
+         if (meta.copy_stack && exp.__cs_suspend) exp.__cs_suspend.value = 0n;
+@@ -2708,8 +2898,11 @@ function create(host, options) {
+       if (e instanceof ExitError) sched.finish(p, e.code, 0);
+       else if (e instanceof TerminateError) sched.finish(p, 0, e.signal);
+       else {
+-        writeStderr(String(e && e.stack || e) + '\n');
+-        sched.finish(p, 1, 0);
++        // the shell says "Segmentation fault", as for any signal; the stack of
++        // the engine is shown when it is an error of the host, or nobody waits
++        const sig = trapSignal(e);
++        if (!sig || p === sched.root) writeStderr(String(e && e.stack || e) + '\n');
++        sched.finish(p, sig ? 0 : 1, sig);
+       }
+     } finally {
+       saveRuntime(p);
+diff --git a/tools/wasmhost.js b/tools/wasmhost.js
+index 4207119..4e836ca 100644
+--- a/tools/wasmhost.js
++++ b/tools/wasmhost.js
+@@ -360,6 +360,13 @@ function main() {
+     umask: process.umask()
+   };
+   const core = globalThis.WasmGenCore.create(host, options);
++  // Diagnostics for tests: WASMGEN_REPORT_MEMORY=1 prints the wasm memory size
++  // before and after the run to stderr (e.g. to see that a loop did not grow it).
++  const reportMemory = process.env.WASMGEN_REPORT_MEMORY === '1';
++  let initialMemoryBytes = 0;
++  if (reportMemory) {
++    try { initialMemoryBytes = core.scheduler().root.rt.memory.buffer.byteLength; } catch (e) {}
++  }
+   let ttyStarted = false;
+   let savedTtyState = null;
+   if (tty.isatty(0)) {
+@@ -401,7 +408,19 @@ function main() {
+     }
+   };
+   core.run().then(
+-    (code) => { cleanupTty(); process.exitCode = code; },
++    (code) => {
++      cleanupTty();
++      if (reportMemory) {
++        try {
++          const rt = core.scheduler().root.rt;
++          const finalBytes = rt.memory.buffer.byteLength;
++          process.stderr.write(`wasm memory bytes: ${initialMemoryBytes} -> ${finalBytes}, scratch used: ${rt.scratchOff}\n`);
++        } catch (e) {
++          process.stderr.write(`wasm memory bytes: error ${e}\n`);
++        }
++      }
++      process.exitCode = code;
++    },
+     (e) => { cleanupTty(); console.error(e && e.stack || e); process.exit(1); }
+   );
+ }
+diff --git a/tools/wasmmat.py b/tools/wasmmat.py
+index 64e5386..7de863e 100644
+--- a/tools/wasmmat.py
++++ b/tools/wasmmat.py
+@@ -54,6 +54,7 @@ LOCAL_SET = 0x21
+ LOCAL_TEE = 0x22
+ GLOBAL_GET = 0x23
+ GLOBAL_SET = 0x24
++MEMORY_GROW = 0x40
+ 
+ # memory
+ I64_LOAD = 0x29
+@@ -208,9 +209,9 @@ STACK_RESERVE = 1 << 16     # kept for malloc/free below a large frame
+ # The allocator and its helpers are the fallback itself: their frames must
+ # never be moved to the heap, or a nearly full stack makes malloc_impl call
+ # malloc for its own frame forever.
+-ALLOC_INTERNAL_FUNCS = ("malloc", "malloc_impl", "free", "heap_init",
++ALLOC_INTERNAL_FUNCS = ("malloc", "malloc_impl", "free", "heap_init", "heap_grow",
+                           "free_insert", "free_remove", "trim_tail",
+-                          "heap_mark", "heap_check_ptr")
++                          "heap_mark", "heap_check_ptr", "bin_of")
+ FRAME_LIMIT = 256           # pymat's small stack array limit
+ PAGE = 65536
+ 
+@@ -2367,6 +2368,13 @@ class FuncGen:
+             return
+         if op in ("jmp", "bnz", "bz"):
+             return
++        if op == "memgrow":
++            self.push_int(a[1])
++            c.op(I32_WRAP_I64)
++            c.op(MEMORY_GROW, 0)
++            c.op(I64_EXTEND_I32_S)
++            c.set(self.ilocal(a[0]))
++            return
+         if op == "mov":
+             if ty in FLOAT_TYPES:
+                 self.push_float(a[1])
+@@ -3410,19 +3418,39 @@ class WasmGen:
+         chunks, data_end = self.build_data()
+         base = (data_end + 0xFFFF) & -0x10000
+         stack_size = self.opts.get("stack_size", STACK_SIZE)
+-        stack_top = base + stack_size
+         stack_limit = base
+-        pages = (stack_top + PAGE - 1) // PAGE
++        stack_top = base + stack_size
+         cs_base = None
+         if self.opts.get("copy_stack"):
+             cs_base = (stack_top + 15) & -16
+-            pages = (cs_base + CS_SIZE + PAGE - 1) // PAGE
++        pages = ((cs_base + CS_SIZE) if cs_base is not None else stack_top)
++        pages = (pages + PAGE - 1) // PAGE
++        meta_memory_pages = pages
++        core_end = None
++        if self.opts.get("heap_grows"):
++            # The C heap starts 6 MiB above the end of the data (4 MiB of host
++            # scratch, 1 MiB of stack, 1 MiB of copyable stack).  The metadata
++            # memory_pages is the end of the data, core_end bounds the host
++            # scratch arena, and the heap grows with memory.grow.
++            core_base = (data_end + PAGE - 1) // PAGE * PAGE
++            core_end = core_base + (4 << 20)
++            stack_limit = core_end
++            stack_top = stack_limit + stack_size
++            if cs_base is not None:
++                cs_base = (stack_top + 15) & -16
++            heap_base = core_base + (6 << 20)
++            used_end = (cs_base + CS_SIZE) if cs_base is not None else stack_top
++            if used_end > heap_base:
++                raise WasmError("--heap-grows needs stack_size + copy_stack <= 2 MiB")
++            pages = heap_base // PAGE
++            meta_memory_pages = core_base // PAGE
+         # ---- metadata
+         meta = {
+             "generator": "wasmmat",
+             "format": 1,
+             "entry": self.entry.pyname if self.entry else None,
+-            "memory_pages": pages,
++            "memory_pages": meta_memory_pages,
++            "core_end": core_end,
+             "stack_top": stack_top,
+             "stack_limit": stack_limit,
+             "data_end": data_end,
+@@ -3651,13 +3679,16 @@ def main(argv):
+                     help="with --copy-stack: yield from loop back edges every N iterations")
+     ap.add_argument("-O1", dest="opt", action="store_true",
+                     help="locals in wasm locals, constants folded, loops as wasm loops")
++    ap.add_argument("--heap-grows", action="store_true",
++                    help="the C heap starts after the host gap and grows with memory.grow")
+     ns = ap.parse_args(argv)
+     data = open(ns.elf, "rb").read()
+     try:
+         wasm, meta = materialize(data, {"stack_size": ns.stack,
+                                          "copy_stack": ns.copy_stack,
+                                          "yield_loops": ns.yield_loops,
+-                                         "opt": ns.opt})
++                                         "opt": ns.opt,
++                                         "heap_grows": ns.heap_grows})
+     except WasmError as e:
+         sys.exit(f"wasmmat: {ns.elf}: {e}")
+     if ns.out.endswith(".wasm"):
+diff --git a/tools/wasmmat_c/libc.c b/tools/wasmmat_c/libc.c
+index bc56dd2..3bd0da7 100644
+--- a/tools/wasmmat_c/libc.c
++++ b/tools/wasmmat_c/libc.c
+@@ -216,12 +216,13 @@ int fprintf(FILE *f, const char *fmt, ...)
+ /* ---------------------------------------------------------------- the entry */
+ 
+ int main(int argc, char **argv);
+-__attribute__((export_name("materialize"))) int materialize_elf(int copy_stack, int yield_loops, int stack_size, int optimize)
++__attribute__((export_name("materialize"))) int materialize_elf(int copy_stack, int yield_loops, int stack_size, int optimize, int heap_grows)
+ {
+-    char loops[16], stack[16], *argv[10] = { "wasmmat", "in.elf", "-o", "out.wasm" };
++    char loops[16], stack[16], *argv[12] = { "wasmmat", "in.elf", "-o", "out.wasm" };
+     int argc = 4;
+     if (optimize) argv[argc++] = "-O1";
+     if (copy_stack) argv[argc++] = "--copy-stack";
++    if (heap_grows) argv[argc++] = "--heap-grows";
+     if (yield_loops) { sprintf(loops, "%d", yield_loops); argv[argc++] = "--yield-loops"; argv[argc++] = loops; }
+     if (stack_size) { sprintf(stack, "%d", stack_size); argv[argc++] = "--stack"; argv[argc++] = stack; }
+     return main(argc, argv);
+diff --git a/tools/wasmmat_c/wasmmat.c b/tools/wasmmat_c/wasmmat.c
+index 51462b6..a6a83ec 100644
+--- a/tools/wasmmat_c/wasmmat.c
++++ b/tools/wasmmat_c/wasmmat.c
+@@ -23,7 +23,7 @@
+ enum {
+     I32 = 0x7F, I64 = 0x7E, F64 = 0x7C, VOID = 0x40, FUNCREF = 0x70, UNREACHABLE = 0x00, BLOCK = 0x02, LOOP = 0x03,
+     IF = 0x04, ELSE = 0x05, END = 0x0B, BR = 0x0C, BR_IF = 0x0D, BR_TABLE = 0x0E, RETURN = 0x0F, CALL = 0x10,
+-    DROP = 0x1A, LOCAL_GET = 0x20, LOCAL_SET = 0x21, LOCAL_TEE = 0x22, GLOBAL_GET = 0x23, GLOBAL_SET = 0x24, I64_LOAD = 0x29,
++    DROP = 0x1A, LOCAL_GET = 0x20, LOCAL_SET = 0x21, LOCAL_TEE = 0x22, GLOBAL_GET = 0x23, GLOBAL_SET = 0x24, MEMORY_GROW = 0x40, I64_LOAD = 0x29,
+     F32_LOAD = 0x2A, F64_LOAD = 0x2B, I64_LOAD8_S = 0x30, I64_LOAD8_U = 0x31, I64_LOAD16_S = 0x32,
+     I64_LOAD16_U = 0x33, I64_LOAD32_S = 0x34, I64_LOAD32_U = 0x35, I64_STORE = 0x37, F32_STORE = 0x38,
+     F64_STORE = 0x39, I64_STORE8 = 0x3C, I64_STORE16 = 0x3D, I64_STORE32 = 0x3E, I32_CONST = 0x41, I64_CONST = 0x42,
+@@ -34,7 +34,7 @@ enum {
+     I64_MUL = 0x7E, I64_DIV_S = 0x7F, I64_DIV_U = 0x80, I64_REM_S = 0x81, I64_REM_U = 0x82, I64_AND = 0x83,
+     I64_OR = 0x84, I64_XOR = 0x85, I64_SHL = 0x86, I64_SHR_S = 0x87, I64_SHR_U = 0x88, F32_ADD = 0x92, F32_SUB = 0x93,
+     F32_MUL = 0x94, F32_DIV = 0x95, F64_NEG = 0x9A, F64_ADD = 0xA0, F64_SUB = 0xA1, F64_MUL = 0xA2, F64_DIV = 0xA3,
+-    I32_WRAP_I64 = 0xA7, I64_EXTEND_I32_U = 0xAD, I64_TRUNC_F64_S = 0xB0, I64_TRUNC_F64_U = 0xB1,
++    I32_WRAP_I64 = 0xA7, I64_EXTEND_I32_S = 0xAC, I64_EXTEND_I32_U = 0xAD, I64_TRUNC_F64_S = 0xB0, I64_TRUNC_F64_U = 0xB1,
+     F32_CONVERT_I64_S = 0xB4, F32_CONVERT_I64_U = 0xB5, F32_DEMOTE_F64 = 0xB6, F64_CONVERT_I64_S = 0xB9,
+     F64_CONVERT_I64_U = 0xBA, F64_PROMOTE_F32 = 0xBB, I64_REINTERPRET_F64 = 0xBD, F64_REINTERPRET_I64 = 0xBF,
+     I64_EXTEND8_S = 0xC2, I64_EXTEND16_S = 0xC3, I64_EXTEND32_S = 0xC4
+@@ -442,13 +442,13 @@ static const char *const type_names[] = { "", "i8", "u8", "i16", "u16", "i32", "
+ #define INT_TYPE(width, sign) (T_I8 + 2 * ((width) == 8 ? 0 : (width) == 16 ? 1 : (width) == 32 ? 2 : 3) + !(sign))
+ 
+ enum Op {
+-    O_UNKNOWN, O_MOV, O_LD, O_ST, O_ADDR, O_COPY, O_CLAIM, O_VLASIZE, O_VLA, O_VASTART, O_ARG, O_CALL, O_RET, O_JMP, O_BNZ, O_BZ,
++    O_UNKNOWN, O_MOV, O_LD, O_ST, O_ADDR, O_COPY, O_CLAIM, O_VLASIZE, O_VLA, O_VASTART, O_ARG, O_CALL, O_RET, O_JMP, O_BNZ, O_BZ, O_MEMGROW,
+     O_ADD, O_SUB, O_MUL, O_DIV, O_UDIV, O_MOD, O_UMOD, O_AND, O_OR, O_XOR, O_SHL, O_SAR, O_SHR,
+     O_EQ, O_NE, O_LT, O_LE, O_GT, O_GE, O_ULT, O_ULE, O_UGT, O_UGE, O_NEG, O_CVT, O_CVTSAT,
+     O_SWITCH, O_SWDISP, O_ENDSWITCH, O_GOTO, O_NORETURN
+ };
+ static const char *const op_names[] = {
+-    "", "mov", "ld", "st", "addr", "copy", "claim", "vlasize", "vla", "vastart", "arg", "call", "ret", "jmp", "bnz", "bz",
++    "", "mov", "ld", "st", "addr", "copy", "claim", "vlasize", "vla", "vastart", "arg", "call", "ret", "jmp", "bnz", "bz", "memgrow",
+     "add", "sub", "mul", "div", "udiv", "mod", "umod", "and", "or", "xor", "shl", "sar", "shr",
+     "eq", "ne", "lt", "le", "gt", "ge", "ult", "ule", "ugt", "uge", "neg", "cvt", "cvtsat",
+     ".switch", ".swdisp", ".endswitch", ".goto", ".noreturn"
+@@ -647,8 +647,8 @@ static void parse_insn(Str line, uint64_t addr, int src_line)
+     if (tags < 2) x->al = 1;
+     /* what the code below takes for granted */
+     {
+-        static const char need[] = { 0, 2, 2, 2, 2, 3, 0, 3, 3, 1, 2, 2, 0, 1, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+-            3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2 };
++        static const char need[] = { 0, 2, 2, 2, 2, 3, 0, 3, 3, 1, 2, 2, 0, 1, 1, 1, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
++            3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2 };
+         int memory = x->op == O_LD || x->op == O_ST;
+         if (x->nargs < need[x->op] || (x->op >= O_ADD && x->op <= O_UGE && x->ty != T_OTHER && !IS_FLOAT(x->ty))
+             || ((memory || x->op == O_MOV) && !IS_INT(x->ty) && !IS_FLOAT(x->ty))
+@@ -684,7 +684,7 @@ typedef struct { Str file; int line; } Where;
+ 
+ static struct {
+     int64_t stack_size;
+-    int copy_stack, yield_loops, opt;
++    int copy_stack, yield_loops, opt, heap_grows;
+     ARRAY(Func) funcs;
+     int *by_addr;                               /* functions in the order of addresses */
+     ARRAY(Cabi) cabi;
+@@ -1425,7 +1425,8 @@ static const Arg zero = { 0, 0, 0, '#', 0, 0 };
+ /* The allocator and its helpers are the fallback itself: their frames must never be moved to the heap, or a nearly full
+    stack makes malloc_impl call malloc for its own frame forever. */
+ static const char *const alloc_internal[] = {
+-    "malloc", "malloc_impl", "free", "heap_init", "free_insert", "free_remove", "trim_tail", "heap_mark", "heap_check_ptr", NULL
++    "malloc", "malloc_impl", "free", "heap_init", "heap_grow", "free_insert", "free_remove", "trim_tail", "heap_mark",
++    "heap_check_ptr", "bin_of", NULL
+ };
+ 
+ /* ---- prologue / epilogue */
+@@ -2493,6 +2494,9 @@ static void emit_insn(const Insn *x)
+     case O_JMP: case O_BNZ: case O_BZ: case O_CLAIM: case O_SWITCH: case O_SWDISP: case O_ENDSWITCH: case O_GOTO:
+         return;
+     case O_NORETURN: op(UNREACHABLE); return;
++    case O_MEMGROW:
++        push_int(a + 1, T_NONE); op(I32_WRAP_I64); op(MEMORY_GROW); op(0); op(I64_EXTEND_I32_S); set(ilocal(a));
++        return;
+     case O_MOV:
+         if (IS_FLOAT(ty)) { push_float(a + 1); set_f(a); }
+         else { push_int(a + 1, a[1].kind == '#' ? ty : T_NONE); set(ilocal(a)); }
+@@ -2793,7 +2797,7 @@ static int by_hex(const void *a, const void *b)
+ }
+ #define COMMA(i) if (i) text(", ")
+ 
+-typedef struct { uint64_t pages, stack_top, stack_limit, data_end, cs_base; } Layout;
++typedef struct { uint64_t pages, stack_top, stack_limit, data_end, cs_base, meta_pages, core_end; } Layout;
+ 
+ static void metadata(const Layout *at, const Func *entry, const Func *exit_hook)
+ {
+@@ -2813,7 +2817,10 @@ static void metadata(const Layout *at, const Func *entry, const Func *exit_hook)
+             "\"sl\": \"__cs_sl\", \"sp\": \"__cs_sp\", \"suspend\": \"__cs_suspend\", \"top\": \"__cs_top\", \"vla_seq\": \"__cs_vla_seq\"}, ");
+         textf("\"size\": %d%s}, ", CS_SIZE, m.opt ? ", \"unwind\": \"return\"" : "");   /* frames are saved when a call returns suspended */
+     }
+-    textf("\"data_end\": %llu, \"entry\": ", (unsigned long long)at->data_end);
++    if (m.heap_grows) textf("\"core_end\": %llu, ", (unsigned long long)at->core_end);
++    else text("\"core_end\": null, ");
++    textf("\"data_end\": %llu, ", (unsigned long long)at->data_end);
++    text("\"entry\": ");
+     if (entry) json(entry->pyname); else text("null");
+     text(", \"format\": 1, \"functions\": {");
+     for (i = 0; i < m.funcs.n; i++) order[i] = i;
+@@ -2841,7 +2848,7 @@ static void metadata(const Layout *at, const Func *entry, const Func *exit_hook)
+         text("], \"result\": "); json(im->result);
+         op('}');
+     }
+-    textf("], \"memory_pages\": %llu, \"pyvars\": [", (unsigned long long)at->pages);
++    textf("], \"memory_pages\": %llu, \"pyvars\": [", (unsigned long long)at->meta_pages);
+     for (n = i = 0; i < elf.nsections; i++) if (is(elf.sections[i].name, ".pyvars")) { COMMA(n++); textf("%llu", (unsigned long long)elf.sections[i].addr); }
+     text("], ");
+     if (m.has_sj) {
+@@ -3012,6 +3019,20 @@ static void materialize(const char *out_name)
+     at.stack_top = at.stack_limit + m.stack_size;
+     at.cs_base = (at.stack_top + 15) / 16 * 16;
+     at.pages = ((m.copy_stack ? at.cs_base + CS_SIZE : at.stack_top) + PAGE - 1) / PAGE;
++    at.meta_pages = at.pages;
++    at.core_end = 0;
++    if (m.heap_grows) {
++        uint64_t core_base = at.stack_limit;
++        uint64_t used_end;
++        at.core_end = core_base + (4UL << 20);
++        at.stack_limit = at.core_end;
++        at.stack_top = at.stack_limit + m.stack_size;
++        at.cs_base = (at.stack_top + 15) / 16 * 16;
++        used_end = m.copy_stack ? at.cs_base + CS_SIZE : at.stack_top;
++        if (used_end > core_base + (6UL << 20)) fail("--heap-grows needs stack_size + copy_stack <= 2 MiB");
++        at.pages = (core_base + (6UL << 20)) / PAGE;
++        at.meta_pages = core_base / PAGE;
++    }
+ 
+     /* ---- the sections */
+     out = fopen(out_name, "wb");
+@@ -3099,7 +3120,7 @@ static void materialize(const char *out_name)
+ 
+ static void usage(void)
+ {
+-    fprintf(stderr, "usage: wasmmat prog.elf -o prog.wasm [-O1] [--stack N] [--copy-stack] [--yield-loops N]\n");
++    fprintf(stderr, "usage: wasmmat prog.elf -o prog.wasm [-O1] [--stack N] [--copy-stack] [--yield-loops N] [--heap-grows]\n");
+     exit(2);
+ }
+ static int64_t number(const char *x)
+@@ -3122,6 +3143,7 @@ int main(int argc, char **argv)
+         if (!strcmp(a, "-o")) { if (++i < argc) out_name = argv[i]; }
+         else if (!strcmp(a, "-O1")) m.opt = 1;
+         else if (!strcmp(a, "--copy-stack")) m.copy_stack = 1;
++        else if (!strcmp(a, "--heap-grows")) m.heap_grows = 1;
+         else if (!strcmp(a, "--stack")) { i++; m.stack_size = number(i < argc ? argv[i] : NULL); }
+         else if (!strcmp(a, "--yield-loops")) { i++; m.yield_loops = number(i < argc ? argv[i] : NULL); }
+         else if (a[0] == '-' || elf_name) usage();
+diff --git a/tools/wasmmat_c/wasmopt.h b/tools/wasmmat_c/wasmopt.h
+index 686315b..a62899e 100644
+--- a/tools/wasmmat_c/wasmopt.h
++++ b/tools/wasmmat_c/wasmopt.h
+@@ -88,7 +88,7 @@ static int uses_of(const Insn *x, int *k)       /* the operands of x that are re
+     case O_JMP: case O_CLAIM: case O_ADDR: case O_VASTART: return 0;
+     case O_ST: case O_COPY: i = 0; end = 2; break;
+     case O_RET: case O_BZ: case O_BNZ: i = 0; end = x->nargs ? 1 : 0; break;
+-    case O_LD: case O_MOV: case O_NEG: case O_CVT: case O_CVTSAT: case O_ARG: case O_CALL: i = 1; end = 2; break;
++    case O_LD: case O_MOV: case O_NEG: case O_CVT: case O_CVTSAT: case O_ARG: case O_CALL: case O_MEMGROW: i = 1; end = 2; break;
+     default: i = 1; end = IS_MARKER(x->op) ? 0 : 3;
+     }
+     for (; i < end; i++) if (x->a[i].kind == 'r') k[n++] = i;
+@@ -527,7 +527,7 @@ static Val value_of(const Insn *x)              /* what x writes to its register
+         return type_range(ty);
+     case O_ADDR: return a[1].kind == '$' ? raw(a + 1) : any_val();
+     case O_CALL: return IS_INT(ty) ? type_range(ty) : any_val();
+-    case O_VASTART: case O_CVTSAT: case O_VLASIZE: case O_NEG: return any_val();
++    case O_VASTART: case O_CVTSAT: case O_VLASIZE: case O_NEG: case O_MEMGROW: return any_val();
+     case O_CVT:
+         if (IS_FLOAT(ty)) return !IS_FLOAT(x->ty2) ? type_range(x->ty2) : fval(a + 1, &p) ? float_val(p, x->ty2) : any_val();
+         v = normal(a + 1, ty);
+diff --git a/tools/wasmopt.py b/tools/wasmopt.py
+index 448753c..7b892e6 100644
+--- a/tools/wasmopt.py
++++ b/tools/wasmopt.py
+@@ -116,7 +116,7 @@ def use_slots(ins):
+         return (0,) if ins.args else ()
+     if op in ("addr", "vastart"):
+         return ()
+-    if op in ("ld", "mov", "neg", "cvt", "cvtsat", "arg", "call"):
++    if op in ("ld", "mov", "neg", "cvt", "cvtsat", "arg", "call", "memgrow"):
+         return (1,)
+     return (1, 2)
+ 
+@@ -363,7 +363,7 @@ class Fold:
+             return self.raw(st, a[1]) if a[1][0] == "$" else None
+         if op == "call":
+             return RANGE.get(ty)
+-        if op in ("vastart", "cvtsat", "vlasize", "neg"):
++        if op in ("vastart", "cvtsat", "vlasize", "neg", "memgrow"):
+             return None
+         if op == "cvt":
+             s, d = ty.split(".")
+diff --git a/tools/wasmproc.js b/tools/wasmproc.js
+index 27a7fc9..56d6391 100644
+--- a/tools/wasmproc.js
++++ b/tools/wasmproc.js
+@@ -66,6 +66,7 @@ class Process {
+     this.fresh = true;
+     this.resuming = false;
+     this.pending = null;
++    this.spawn = null;       // what a child of spawn has to do before its program
+     this.rt = null;          // the host's wasm/runtime state for this process
+     this.argv = [];
+     this.env = new Map();
