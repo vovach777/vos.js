@@ -36,6 +36,11 @@ class Bytes extends Uint8Array {
       return new Bytes(v.buffer, v.byteOffset || 0, v.byteLength);
     return new Bytes(v || 0);
   }
+  static view(v) {
+    if (v instanceof Uint8Array) return v;
+    if (v instanceof ArrayBuffer) return new Uint8Array(v);
+    return Bytes.from(v);
+  }
   static alloc(n, fill) {
     const b = new Bytes(n | 0);
     if (fill !== undefined) b.fill(fill);
@@ -318,8 +323,17 @@ function create(host, options) {
   // scratch arena above the module's initial memory (its stack is below that)
   let scratchBase = meta.memory_pages * 65536;
   let scratchOff = 0;
+  function coreEndLimit() {
+    return meta && meta.core_end ? Number(meta.core_end) : 0;
+  }
   function alloc(n) {
     n = (n + 7) & ~7;
+    const ce = coreEndLimit();
+    if (ce && scratchBase + scratchOff + n > ce) {
+      const e = new Error('ENOMEM');
+      e.code = 'ENOMEM';
+      throw e;
+    }
     if (scratchBase + scratchOff + n > memory.buffer.byteLength) {
       const have = memory.buffer.byteLength - scratchBase;
       const need = Math.ceil((scratchOff + n - have) / 65536);
@@ -389,6 +403,7 @@ function create(host, options) {
   let fdFlags = new Map();
   let mmapMaps = new Map();
   let dirState = new Map();
+  let dirFree = [];   // scratch addresses of closed directories, reused by opendir
   let cwd = '/';
   let env = new Map();
   function errnoOf(e) {
@@ -1239,7 +1254,7 @@ function create(host, options) {
           const rp = resolvePath(readCStr(p));
           const st = hcall(currentProc, 'stat', rp);
           if (!isDir(st)) { setErrno(20); return -1; }
-          cwd = proc.cwd = rp;   // exec looks a relative name up in proc.cwd
+          cwd = proc.cwd = rp;
           return 0;
         } catch (e) { if (e === HOST_SUSPEND) throw e; return setErrno(e); }
       };
@@ -1758,26 +1773,55 @@ function create(host, options) {
         const anonymous = fl & 0x20;
         if (len === 0 || (of & 4095) || (fl & 0x10) || ![1, 2].includes(fl & 3)) { setErrno(22); return -1n; }
         if (!anonymous && (fl & 1)) { setErrno(19); return -1n; }
-        const size = Math.ceil(len / 4096) * 4096;
-        const raw = alloc(size + 4096);
-        const p = Math.ceil(raw / 4096) * 4096;
-        writeBytes(p, Bytes.alloc(size));
+        // Check the descriptor and read the file before taking memory: a bad
+        // descriptor or a failed read must not leave a mapping behind.
+        let content = null;
         if (!anonymous) {
+          const obj = fileFd(Number(fd));
+          if (!obj) { setErrno(fdTable.has(Number(fd)) ? 29 : 9); return -1n; }
           try {
-            const obj = fileFd(Number(fd));
-            if (!obj) { setErrno(fdTable.has(Number(fd)) ? 29 : 9); return -1n; }
             const b = Bytes.alloc(len);
             const got = hcall(currentProc, 'read', obj.nodeFd, b, 0, len, of);
-            if (got > 0) writeBytes(p, b.subarray(0, got));
+            if (got < 0n) return -1n;
+            if (got > 0) content = b.subarray(0, Number(got));
           } catch (e) { if (e === HOST_SUSPEND) throw e; setErrno(e); return -1n; }
         }
-        mmapMaps.set(p, size);
+        const size = Math.ceil(len / 4096) * 4096;
+        const mapped = !!coreEndLimit();
+        let raw = null, p;
+        try {
+          if (mapped) {
+            // The host scratch arena is bounded by core_end; take the mapping
+            // from the program's own malloc so a growing C heap cannot collide.
+            if (!exp || typeof exp.malloc !== 'function') { setErrno(12); return -1n; }
+            raw = Number(exp.malloc(BigInt(size + 4096)));
+            if (!raw) { setErrno(12); return -1n; }
+          } else {
+            raw = alloc(size + 4096);
+          }
+          p = Math.ceil(raw / 4096) * 4096;
+          writeBytes(p, Bytes.alloc(size));
+          if (content) writeBytes(p, content);
+        } catch (e) {
+          if (mapped && raw && exp && typeof exp.free === 'function') {
+            try { exp.free(BigInt(raw)); } catch (e2) { if (e2 === HOST_SUSPEND) throw e2; }
+          }
+          if (e === HOST_SUSPEND) throw e;
+          setErrno(e);
+          return -1n;
+        }
+        mmapMaps.set(p, mapped ? { size, raw } : size);
         return BigInt(p);
       };
       case 'munmap': return (addr, n) => {
         const p = Number(addr), size = Math.ceil(Number(n) / 4096) * 4096;
-        if (mmapMaps.get(p) !== size) { setErrno(22); return -1; }
+        const m = mmapMaps.get(p);
+        const msize = typeof m === 'object' && m !== null ? m.size : m;
+        if (msize !== size) { setErrno(22); return -1; }
         mmapMaps.delete(p);
+        if (typeof m === 'object' && m !== null && exp && typeof exp.free === 'function') {
+          try { exp.free(BigInt(m.raw)); } catch (e) { if (e === HOST_SUSPEND) throw e; }
+        }
         return 0;
       };
       case 'ftruncate': return (fd, n) => {
@@ -2017,7 +2061,7 @@ function create(host, options) {
       case 'opendir': return (p) => {
         try {
           const ents = hcall(currentProc, 'readdir', resolvePathBuf(p));
-          const addr = alloc(280);
+          const addr = dirFree.length ? dirFree.pop() : alloc(280);
           dirState.set(addr, { ents, pos: 0, addr });
           return BigInt(addr);
         } catch (e) { if (e === HOST_SUSPEND) throw e; setErrno(e); return 0n; }
@@ -2050,7 +2094,9 @@ function create(host, options) {
         return BigInt(st.addr);
       };
       case 'closedir': return (dir) => {
-        if (!dirState.delete(Number(dir))) { setErrno(22); return -1; }
+        const addr = Number(dir);
+        if (!dirState.delete(addr)) { setErrno(22); return -1; }
+        dirFree.push(addr);
         return 0;
       };
       case 'mkstemp': return (tmpl) => {
@@ -2167,10 +2213,10 @@ function create(host, options) {
     if (bytesOpt && bytesOpt === options.rootBytes) return rootModule;
     const key = bytesOpt ? (String(filePath) + ':' + bytesOpt.length) : real;
     if (progCache.has(key)) return progCache.get(key);
-    const bytes = bytesOpt
-      ? Bytes.from(bytesOpt)
-      : Bytes.from(hcall(currentProc, 'readFile', real));
-    const rec = { bytes, meta: readMeta(bytes), module: new WebAssembly.Module(bytes), name: real };
+    const bytes = Bytes.view(bytesOpt
+      ? bytesOpt
+      : hcall(currentProc, 'readFile', real));
+    const rec = { meta: readMeta(bytes), module: new WebAssembly.Module(bytes), name: real };
     progCache.set(key, rec);
     return rec;
   }
@@ -2203,7 +2249,7 @@ function create(host, options) {
   function saveRuntime(p) {
     p.rt = {
       meta, memory, exp, scratchBase, scratchOff, errnoAddr, lastErrno, ctimePtr,
-      fdFlags, mmapMaps, dirState, fdTable, popenFds, nextPopenFd,
+      fdFlags, mmapMaps, dirState, dirFree, fdTable, popenFds, nextPopenFd,
       sigActions, nodeSigHandlers, sigMask, sigPending, signalDeliveryDepth, sjLive, sjLast,
       atexitFns, strerrorCache, envPtrs, procUmask, cwd, env, addrToName
     };
@@ -2213,7 +2259,7 @@ function create(host, options) {
     meta = rt.meta; memory = rt.memory; exp = rt.exp;
     scratchBase = rt.scratchBase; scratchOff = rt.scratchOff;
     errnoAddr = rt.errnoAddr; lastErrno = rt.lastErrno; ctimePtr = rt.ctimePtr;
-    fdFlags = rt.fdFlags; mmapMaps = rt.mmapMaps; dirState = rt.dirState;
+    fdFlags = rt.fdFlags; mmapMaps = rt.mmapMaps; dirState = rt.dirState; dirFree = rt.dirFree;
     fdTable = rt.fdTable; popenFds = rt.popenFds; nextPopenFd = rt.nextPopenFd;
     sigActions = rt.sigActions; nodeSigHandlers = rt.nodeSigHandlers;
     sigMask = rt.sigMask; sigPending = rt.sigPending;
@@ -2261,6 +2307,7 @@ function create(host, options) {
     fdFlags = opts.fdFlags ? new Map(opts.fdFlags) : new Map();
     mmapMaps = new Map();
     dirState = new Map();
+    dirFree = [];
     cwd = opts.cwd || '/';
     env = new Map(envMap || []);
     fdTable = new Map();
@@ -2369,8 +2416,8 @@ function create(host, options) {
       let hit = elfCache.get(abs);
       if (!hit || hit.bytes !== bytes) {
         if (hit) dropPool(hit.rec);
-        const own = Bytes.from(bytes);
-        hit = { bytes, rec: { bytes: own, meta: readMeta(own), module: new WebAssembly.Module(own), name: abs } };
+        const view = Bytes.view(bytes);
+        hit = { bytes, rec: { meta: readMeta(view), module: new WebAssembly.Module(view), name: abs } };
       }
       elfCache.delete(abs);
       elfCache.set(abs, hit);
@@ -2451,9 +2498,48 @@ function create(host, options) {
   //      fails, with %x for errno.  The child then exits with 255.  exec closes
   //      err_fd by its CLOEXEC, so an empty end of file says that it worked
   function spawnProcess(p, ptr) {
+    const memSize = memory.buffer.byteLength;
+    if (!(ptr > 0 && ptr + 96 <= memSize)) { setErrno(14); return -1; }   // EFAULT
     const dv = new DataView(memory.buffer);
     const num = (at) => Number(dv.getBigInt64(ptr + at, true));
-    const errFd = num(80), texts = num(88), closeOthers = !!(num(48) & 1), mask = num(56), group = num(64);
+    const readStr = (a) => {
+      if (a === 0) return '';
+      if (!(a > 0 && a < memSize)) return null;
+      const u8 = new Uint8Array(memory.buffer, a, memSize - a);
+      const z = u8.indexOf(0);
+      return z < 0 ? null : utf8Decode(u8.subarray(0, z));
+    };
+    const readStrings = (a) => {
+      if (!(a > 0 && a + 8 <= memSize)) return null;
+      const out = [];
+      const adv = new DataView(memory.buffer);
+      for (let at = a; at + 8 <= memSize; at += 8) {
+        const v = adv.getBigUint64(at, true);
+        if (v === 0n) return out;
+        if (v > BigInt(memSize - 1)) return null;
+        const s = readStr(Number(v));
+        if (s === null) return null;
+        out.push(s);
+      }
+      return null;
+    };
+    const filesPtr = num(0), argvPtr = num(8), envPtr = num(16), cwdPtr = num(24);
+    const fdsPtr = num(32), nfds = num(40), textsPtr = num(88);
+    const fileList = readStrings(filesPtr);
+    const argvList = readStrings(argvPtr);
+    const envList = envPtr ? readStrings(envPtr) : null;
+    const cwdStr = cwdPtr ? readStr(cwdPtr) : null;
+    if (fileList === null || argvList === null || (envPtr && envList === null)
+        || (cwdPtr && cwdStr === null)
+        || !Number.isSafeInteger(nfds) || nfds < 0 || nfds > Math.floor(memSize / 8)
+        || (nfds > 0 && (fdsPtr <= 0 || fdsPtr + nfds * 8 > memSize))
+        || !(textsPtr > 0 && textsPtr + 24 <= memSize)) { setErrno(14); return -1; }
+    const textList = [0, 8, 16].map((at) => {
+      const a = Number(dv.getBigUint64(textsPtr + at, true));
+      return a === 0 ? '' : readStr(a);
+    });
+    if (textList.some((s) => s === null)) { setErrno(14); return -1; }
+    const errFd = num(80), closeOthers = !!(num(48) & 1), mask = num(56), group = num(64);
     const files = new Map(), flags = new Map();
     for (const [fd, obj] of fdTable) {
       if (popenFds.has(fd) || (closeOthers && fd > 2 && fd !== errFd)) continue;
@@ -2461,7 +2547,7 @@ function create(host, options) {
       if (fdFlags.has(fd)) flags.set(fd, fdFlags.get(fd));
     }
     let bad = 0;
-    for (let i = 0, at = num(32); i < num(40); i++, at += 8) {
+    for (let i = 0, at = fdsPtr; i < nfds; i++, at += 8) {
       const from = dv.getInt32(at, true), to = dv.getInt32(at + 4, true);
       if (!fdTable.has(from)) { bad = 9; continue; }
       if (to < 0) files.delete(from); else files.set(to, fdTable.get(from));
@@ -2475,14 +2561,18 @@ function create(host, options) {
     child.parent = p;
     child.pgid = group < 0 ? (p.pgid || p.pid) : (group || child.pid);
     child.cwd = cwd;
+    const spawnEnv = envPtr ? new Map(envList.map((s) => {
+      const i = s.indexOf('=');
+      return i < 0 ? [s, ''] : [s.slice(0, i), s.slice(i + 1)];
+    })) : new Map(env);
     child.spawn = {
-      files: readPtrArray(num(0)), argv: readPtrArray(num(8)), env: readEnv(num(16)),
-      cwd: num(24) ? readCStr(num(24)) : null, bad, errno: 0, errFd,
-      texts: [0, 8, 16].map((at) => readCStr(dv.getBigUint64(texts + at, true)))
+      files: fileList, argv: argvList, env: spawnEnv,
+      cwd: cwdStr, bad, errno: 0, errFd,
+      texts: textList
     };
     child.rt = {
       meta, memory: null, exp: null, scratchBase: 0, scratchOff: 0, errnoAddr: 0, lastErrno: 0, ctimePtr: 0,
-      fdFlags: flags, mmapMaps: new Map(), dirState: new Map(), fdTable: files,
+      fdFlags: flags, mmapMaps: new Map(), dirState: new Map(), dirFree: [], fdTable: files,
       popenFds: new Map(), nextPopenFd: 1000,
       sigActions: ignored, nodeSigHandlers: new Map(), sigMask: 0n, sigPending: 0n,
       sjLive: new Set(), sjLast: 0, atexitFns: [], strerrorCache: new Map(), envPtrs: new Map(),
@@ -2694,7 +2784,7 @@ function create(host, options) {
       scratchBase: par.scratchBase, scratchOff: par.scratchOff,
       errnoAddr: par.errnoAddr, lastErrno: par.lastErrno, ctimePtr: par.ctimePtr,
       fdFlags: new Map(par.fdFlags), mmapMaps: new Map(par.mmapMaps),
-      dirState: new Map(par.dirState), fdTable: cfd,
+      dirState: new Map(par.dirState), dirFree: par.dirFree.slice(), fdTable: cfd,
       popenFds: new Map(par.popenFds), nextPopenFd: par.nextPopenFd,
       sigActions: new Map(par.sigActions), nodeSigHandlers: new Map(),
       sigMask: par.sigMask, sigPending: par.sigPending,
