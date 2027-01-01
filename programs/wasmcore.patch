@@ -1,12 +1,42 @@
-The core at commit 95c9b21 of the branch wasm-merge, which is not in vovach777/tinycc yet: exec of a
+The core at commit 68b4cf7 of the line of SubQ, which is not in vovach777/tinycc yet, with trap, spawn and chdir: exec of a
 program made by tcc, the scheduler's pauses, POSIX record locks in fcntl, output that waits for the
 terminal, at most 150 MB of memory kept for the next fork.  On top of it ours: a trap of wasm is a
 signal; fork and exec in one call, without a copy of the memory (spawnProcess).
 diff --git a/tools/wasmcore.js b/tools/wasmcore.js
-index bf5c89d..7685a4a 100644
+index bf5c89d..969b3cc 100644
 --- a/tools/wasmcore.js
 +++ b/tools/wasmcore.js
-@@ -369,6 +369,13 @@ function create(host, options) {
+@@ -36,6 +36,11 @@ class Bytes extends Uint8Array {
+       return new Bytes(v.buffer, v.byteOffset || 0, v.byteLength);
+     return new Bytes(v || 0);
+   }
++  static view(v) {
++    if (v instanceof Uint8Array) return v;
++    if (v instanceof ArrayBuffer) return new Uint8Array(v);
++    return Bytes.from(v);
++  }
+   static alloc(n, fill) {
+     const b = new Bytes(n | 0);
+     if (fill !== undefined) b.fill(fill);
+@@ -318,8 +323,17 @@ function create(host, options) {
+   // scratch arena above the module's initial memory (its stack is below that)
+   let scratchBase = meta.memory_pages * 65536;
+   let scratchOff = 0;
++  function coreEndLimit() {
++    return meta && meta.core_end ? Number(meta.core_end) : 0;
++  }
+   function alloc(n) {
+     n = (n + 7) & ~7;
++    const ce = coreEndLimit();
++    if (ce && scratchBase + scratchOff + n > ce) {
++      const e = new Error('ENOMEM');
++      e.code = 'ENOMEM';
++      throw e;
++    }
+     if (scratchBase + scratchOff + n > memory.buffer.byteLength) {
+       const have = memory.buffer.byteLength - scratchBase;
+       const need = Math.ceil((scratchOff + n - have) / 65536);
+@@ -369,6 +383,13 @@ function create(host, options) {
      }
      return arr;
    }
@@ -20,7 +50,15 @@ index bf5c89d..7685a4a 100644
    function writeI32(addr, v) {
      new DataView(memory.buffer).setInt32(Number(addr), v, true);
    }
-@@ -395,7 +402,7 @@ function create(host, options) {
+@@ -382,6 +403,7 @@ function create(host, options) {
+   let fdFlags = new Map();
+   let mmapMaps = new Map();
+   let dirState = new Map();
++  let dirFree = [];   // scratch addresses of closed directories, reused by opendir
+   let cwd = '/';
+   let env = new Map();
+   function errnoOf(e) {
+@@ -395,7 +417,7 @@ function create(host, options) {
      if (eOrCode === HOST_SUSPEND) throw eOrCode;
      const code = typeof eOrCode === 'number' ? eOrCode : errnoOf(eOrCode);
      lastErrno = code;
@@ -29,7 +67,7 @@ index bf5c89d..7685a4a 100644
      return -1;
    }
  
-@@ -582,6 +589,86 @@ function create(host, options) {
+@@ -582,6 +604,86 @@ function create(host, options) {
      if (obj.kind === 'pipe') return pipeStat(obj.pipe.len);
      try { return hcall(currentProc, 'fstat', obj.nodeFd); } catch (e) { if (e === HOST_SUSPEND) throw e; return null; }
    }
@@ -116,7 +154,7 @@ index bf5c89d..7685a4a 100644
    function jsStat(kind, p) {
      try {
        if (devFdNumber(p) !== null) {
-@@ -822,6 +909,8 @@ function create(host, options) {
+@@ -822,6 +924,8 @@ function create(host, options) {
          throw new Error('wasm host: no function for signal handler 0x' +
            BigInt.asUintN(64, act.handler).toString(16));
        exp[name](BigInt(s));
@@ -125,7 +163,7 @@ index bf5c89d..7685a4a 100644
      } finally {
        signalDeliveryDepth--;
        sigMask = saved;
-@@ -957,6 +1046,7 @@ function create(host, options) {
+@@ -957,6 +1061,7 @@ function create(host, options) {
          if (popenFds.has(f)) { popenFds.delete(f); return 0; }
          const obj = fdTable.get(f);
          if (!obj) { setErrno(9); return -1; }
@@ -133,7 +171,7 @@ index bf5c89d..7685a4a 100644
          fdTable.delete(f);
          fdFlags.delete(f);
          dropFdRef(obj);
-@@ -1045,7 +1135,10 @@ function create(host, options) {
+@@ -1045,7 +1150,10 @@ function create(host, options) {
            return BigInt(res.n);
          }
          if (obj.kind === 'file' && isTtyFd(obj.nodeFd)) {
@@ -145,16 +183,16 @@ index bf5c89d..7685a4a 100644
            return BigInt(len);
          }
          const r = jsWrite(f, b, 0, len);
-@@ -1146,7 +1239,7 @@ function create(host, options) {
+@@ -1146,7 +1254,7 @@ function create(host, options) {
            const rp = resolvePath(readCStr(p));
            const st = hcall(currentProc, 'stat', rp);
            if (!isDir(st)) { setErrno(20); return -1; }
 -          cwd = rp;
-+          cwd = proc.cwd = rp;   // exec looks a relative name up in proc.cwd
++          cwd = proc.cwd = rp;
            return 0;
          } catch (e) { if (e === HOST_SUSPEND) throw e; return setErrno(e); }
        };
-@@ -1225,7 +1318,10 @@ function create(host, options) {
+@@ -1225,7 +1333,10 @@ function create(host, options) {
          const obj = fdTable.get(o);
          if (!obj) { setErrno(9); return -1; }
          const old = fdTable.get(n);
@@ -166,7 +204,7 @@ index bf5c89d..7685a4a 100644
          obj.refs++;
          fdTable.set(n, obj);
          fdFlags.delete(n);
-@@ -1256,13 +1352,7 @@ function create(host, options) {
+@@ -1256,13 +1367,7 @@ function create(host, options) {
        };
        case 'execve': return (pPath, argvPtr, envpPtr) => {
          const argv = readPtrArray(argvPtr);
@@ -181,7 +219,7 @@ index bf5c89d..7685a4a 100644
        };
        case 'execv': return (pPath, argvPtr) => {
          return startExec(proc, readCStr(pPath), readPtrArray(argvPtr), new Map(env));
-@@ -1486,7 +1576,8 @@ function create(host, options) {
+@@ -1486,7 +1591,8 @@ function create(host, options) {
          const ta = target.rt ? (target.rt.sigActions.get(s) || { handler: 0n, mask: 0n, flags: 0 }) : { handler: 0n, mask: 0n, flags: 0 };
          if (ta.handler === 1n) return 0;
          if (ta.handler > 1n) {
@@ -191,7 +229,72 @@ index bf5c89d..7685a4a 100644
              target.pending.interrupted = true;
            target.rt.sigPending |= sigBit(s);
            if (target.status === 'blocked') target.status = 'ready';
-@@ -1803,12 +1894,78 @@ function create(host, options) {
+@@ -1667,26 +1773,55 @@ function create(host, options) {
+         const anonymous = fl & 0x20;
+         if (len === 0 || (of & 4095) || (fl & 0x10) || ![1, 2].includes(fl & 3)) { setErrno(22); return -1n; }
+         if (!anonymous && (fl & 1)) { setErrno(19); return -1n; }
+-        const size = Math.ceil(len / 4096) * 4096;
+-        const raw = alloc(size + 4096);
+-        const p = Math.ceil(raw / 4096) * 4096;
+-        writeBytes(p, Bytes.alloc(size));
++        // Check the descriptor and read the file before taking memory: a bad
++        // descriptor or a failed read must not leave a mapping behind.
++        let content = null;
+         if (!anonymous) {
++          const obj = fileFd(Number(fd));
++          if (!obj) { setErrno(fdTable.has(Number(fd)) ? 29 : 9); return -1n; }
+           try {
+-            const obj = fileFd(Number(fd));
+-            if (!obj) { setErrno(fdTable.has(Number(fd)) ? 29 : 9); return -1n; }
+             const b = Bytes.alloc(len);
+             const got = hcall(currentProc, 'read', obj.nodeFd, b, 0, len, of);
+-            if (got > 0) writeBytes(p, b.subarray(0, got));
++            if (got < 0n) return -1n;
++            if (got > 0) content = b.subarray(0, Number(got));
+           } catch (e) { if (e === HOST_SUSPEND) throw e; setErrno(e); return -1n; }
+         }
+-        mmapMaps.set(p, size);
++        const size = Math.ceil(len / 4096) * 4096;
++        const mapped = !!coreEndLimit();
++        let raw = null, p;
++        try {
++          if (mapped) {
++            // The host scratch arena is bounded by core_end; take the mapping
++            // from the program's own malloc so a growing C heap cannot collide.
++            if (!exp || typeof exp.malloc !== 'function') { setErrno(12); return -1n; }
++            raw = Number(exp.malloc(BigInt(size + 4096)));
++            if (!raw) { setErrno(12); return -1n; }
++          } else {
++            raw = alloc(size + 4096);
++          }
++          p = Math.ceil(raw / 4096) * 4096;
++          writeBytes(p, Bytes.alloc(size));
++          if (content) writeBytes(p, content);
++        } catch (e) {
++          if (mapped && raw && exp && typeof exp.free === 'function') {
++            try { exp.free(BigInt(raw)); } catch (e2) { if (e2 === HOST_SUSPEND) throw e2; }
++          }
++          if (e === HOST_SUSPEND) throw e;
++          setErrno(e);
++          return -1n;
++        }
++        mmapMaps.set(p, mapped ? { size, raw } : size);
+         return BigInt(p);
+       };
+       case 'munmap': return (addr, n) => {
+         const p = Number(addr), size = Math.ceil(Number(n) / 4096) * 4096;
+-        if (mmapMaps.get(p) !== size) { setErrno(22); return -1; }
++        const m = mmapMaps.get(p);
++        const msize = typeof m === 'object' && m !== null ? m.size : m;
++        if (msize !== size) { setErrno(22); return -1; }
+         mmapMaps.delete(p);
++        if (typeof m === 'object' && m !== null && exp && typeof exp.free === 'function') {
++          try { exp.free(BigInt(m.raw)); } catch (e) { if (e === HOST_SUSPEND) throw e; }
++        }
+         return 0;
+       };
+       case 'ftruncate': return (fd, n) => {
+@@ -1803,12 +1938,78 @@ function create(host, options) {
            terminal.flush(Number(arg));
            return 0;
          }
@@ -231,7 +334,7 @@ index bf5c89d..7685a4a 100644
 +          else if (whence === 2) {
 +            const st = statOfFd(f);
 +            base = st ? BigInt(Math.trunc(Number(st.size || 0))) : 0n;
-+          }
+           }
 +          let start = base + rawStart;
 +          let end;
 +          if (rawLen === 0n) end = null;
@@ -252,7 +355,7 @@ index bf5c89d..7685a4a 100644
 +              dv.setInt16(ptr, 2, true);               // F_UNLCK
 +            }
 +            return 0;
-           }
++          }
 +          if (ltype !== 2) {
 +            const conflict = findLockConflict(key, proc.pid, ltype, start, end);
 +            if (conflict) {
@@ -273,7 +376,27 @@ index bf5c89d..7685a4a 100644
            return 0;
          }
          if (c === 1) return fdFlags.get(f) || 0; // F_GETFD
-@@ -1941,6 +2098,17 @@ function create(host, options) {
+@@ -1860,7 +2061,7 @@ function create(host, options) {
+       case 'opendir': return (p) => {
+         try {
+           const ents = hcall(currentProc, 'readdir', resolvePathBuf(p));
+-          const addr = alloc(280);
++          const addr = dirFree.length ? dirFree.pop() : alloc(280);
+           dirState.set(addr, { ents, pos: 0, addr });
+           return BigInt(addr);
+         } catch (e) { if (e === HOST_SUSPEND) throw e; setErrno(e); return 0n; }
+@@ -1893,7 +2094,9 @@ function create(host, options) {
+         return BigInt(st.addr);
+       };
+       case 'closedir': return (dir) => {
+-        if (!dirState.delete(Number(dir))) { setErrno(22); return -1; }
++        const addr = Number(dir);
++        if (!dirState.delete(addr)) { setErrno(22); return -1; }
++        dirFree.push(addr);
+         return 0;
+       };
+       case 'mkstemp': return (tmpl) => {
+@@ -1941,6 +2144,17 @@ function create(host, options) {
    // scratch), so no state leaks from the previous child.
    const instancePools = new Map();
    const MAX_POOLED_INSTANCES = 2;
@@ -291,7 +414,7 @@ index bf5c89d..7685a4a 100644
    function makeProcProxy(p) {
      const box = { proc: p };
      const proxy = new Proxy({}, {
-@@ -1962,9 +2130,14 @@ function create(host, options) {
+@@ -1962,9 +2176,14 @@ function create(host, options) {
      return { exports, memory, box };
    }
    function acquireForkInstance(p, moduleRec, procArg) {
@@ -306,7 +429,7 @@ index bf5c89d..7685a4a 100644
        rec.box.proc = procArg || p;
        return rec;
      }
-@@ -1974,9 +2147,13 @@ function create(host, options) {
+@@ -1974,9 +2193,13 @@ function create(host, options) {
      const rt = p && p.rt;
      if (!rt || !rt.exp || !rt.memory || rt.instanceReleased) return;
      rt.instanceReleased = true;
@@ -320,7 +443,7 @@ index bf5c89d..7685a4a 100644
      if (pool) pool.push(rec); else instancePools.set(p.moduleRec, [rec]);
    }
    function loadProgramModule(filePath, bytesOpt) {
-@@ -1984,6 +2161,10 @@ function create(host, options) {
+@@ -1984,12 +2207,16 @@ function create(host, options) {
      if (!bytesOpt) {
        try { real = hcall(currentProc, 'realpath', filePath); } catch (e) { if (e === HOST_SUSPEND) throw e; if (e === HOST_SUSPEND) throw e; real = filePath; }
      }
@@ -330,8 +453,18 @@ index bf5c89d..7685a4a 100644
 +    if (bytesOpt && bytesOpt === options.rootBytes) return rootModule;
      const key = bytesOpt ? (String(filePath) + ':' + bytesOpt.length) : real;
      if (progCache.has(key)) return progCache.get(key);
-     const bytes = bytesOpt
-@@ -2003,8 +2184,13 @@ function create(host, options) {
+-    const bytes = bytesOpt
+-      ? Bytes.from(bytesOpt)
+-      : Bytes.from(hcall(currentProc, 'readFile', real));
+-    const rec = { bytes, meta: readMeta(bytes), module: new WebAssembly.Module(bytes), name: real };
++    const bytes = Bytes.view(bytesOpt
++      ? bytesOpt
++      : hcall(currentProc, 'readFile', real));
++    const rec = { meta: readMeta(bytes), module: new WebAssembly.Module(bytes), name: real };
+     progCache.set(key, rec);
+     return rec;
+   }
+@@ -2003,8 +2230,13 @@ function create(host, options) {
          throw new Error(`wasm host: import ${imp.cfunc || imp.name} is not supported in the host`);
        }
        const result = imp.result;
@@ -346,7 +479,33 @@ index bf5c89d..7685a4a 100644
          if (result === 'void' || result === undefined || result === '') return undefined;
          if (result === 'f64' || result === 'f32' || result === 'double' || result === 'float')
            return Number(r);
-@@ -2115,10 +2301,13 @@ function create(host, options) {
+@@ -2017,7 +2249,7 @@ function create(host, options) {
+   function saveRuntime(p) {
+     p.rt = {
+       meta, memory, exp, scratchBase, scratchOff, errnoAddr, lastErrno, ctimePtr,
+-      fdFlags, mmapMaps, dirState, fdTable, popenFds, nextPopenFd,
++      fdFlags, mmapMaps, dirState, dirFree, fdTable, popenFds, nextPopenFd,
+       sigActions, nodeSigHandlers, sigMask, sigPending, signalDeliveryDepth, sjLive, sjLast,
+       atexitFns, strerrorCache, envPtrs, procUmask, cwd, env, addrToName
+     };
+@@ -2027,7 +2259,7 @@ function create(host, options) {
+     meta = rt.meta; memory = rt.memory; exp = rt.exp;
+     scratchBase = rt.scratchBase; scratchOff = rt.scratchOff;
+     errnoAddr = rt.errnoAddr; lastErrno = rt.lastErrno; ctimePtr = rt.ctimePtr;
+-    fdFlags = rt.fdFlags; mmapMaps = rt.mmapMaps; dirState = rt.dirState;
++    fdFlags = rt.fdFlags; mmapMaps = rt.mmapMaps; dirState = rt.dirState; dirFree = rt.dirFree;
+     fdTable = rt.fdTable; popenFds = rt.popenFds; nextPopenFd = rt.nextPopenFd;
+     sigActions = rt.sigActions; nodeSigHandlers = rt.nodeSigHandlers;
+     sigMask = rt.sigMask; sigPending = rt.sigPending;
+@@ -2075,6 +2307,7 @@ function create(host, options) {
+     fdFlags = opts.fdFlags ? new Map(opts.fdFlags) : new Map();
+     mmapMaps = new Map();
+     dirState = new Map();
++    dirFree = [];
+     cwd = opts.cwd || '/';
+     env = new Map(envMap || []);
+     fdTable = new Map();
+@@ -2115,10 +2348,13 @@ function create(host, options) {
      if (name.indexOf('/') >= 0) {
        let rp = name;
        if (!path.isAbsolute(rp)) rp = path.resolve(p.cwd || '/', rp);
@@ -362,7 +521,7 @@ index bf5c89d..7685a4a 100644
        }
        if (isDir(st)) { setErrno(13); return { error: 13 }; }
        if ((st.mode & 0o111) === 0) return { error: 13 };
-@@ -2164,18 +2353,43 @@ function create(host, options) {
+@@ -2164,18 +2400,43 @@ function create(host, options) {
        return p.moduleRec;
      return null;
    }
@@ -385,8 +544,8 @@ index bf5c89d..7685a4a 100644
 +      let hit = elfCache.get(abs);
 +      if (!hit || hit.bytes !== bytes) {
 +        if (hit) dropPool(hit.rec);
-+        const own = Bytes.from(bytes);
-+        hit = { bytes, rec: { bytes: own, meta: readMeta(own), module: new WebAssembly.Module(own), name: abs } };
++        const view = Bytes.view(bytes);
++        hit = { bytes, rec: { meta: readMeta(view), module: new WebAssembly.Module(view), name: abs } };
 +      }
 +      elfCache.delete(abs);
 +      elfCache.set(abs, hit);
@@ -410,7 +569,7 @@ index bf5c89d..7685a4a 100644
      }
    }
    function startExec(p, file, argv, envMap) {
-@@ -2220,6 +2434,89 @@ function create(host, options) {
+@@ -2220,6 +2481,132 @@ function create(host, options) {
      p.suspend('execing');
      return 0;
    }
@@ -431,9 +590,48 @@ index bf5c89d..7685a4a 100644
 +  //      fails, with %x for errno.  The child then exits with 255.  exec closes
 +  //      err_fd by its CLOEXEC, so an empty end of file says that it worked
 +  function spawnProcess(p, ptr) {
++    const memSize = memory.buffer.byteLength;
++    if (!(ptr > 0 && ptr + 96 <= memSize)) { setErrno(14); return -1; }   // EFAULT
 +    const dv = new DataView(memory.buffer);
 +    const num = (at) => Number(dv.getBigInt64(ptr + at, true));
-+    const errFd = num(80), texts = num(88), closeOthers = !!(num(48) & 1), mask = num(56), group = num(64);
++    const readStr = (a) => {
++      if (a === 0) return '';
++      if (!(a > 0 && a < memSize)) return null;
++      const u8 = new Uint8Array(memory.buffer, a, memSize - a);
++      const z = u8.indexOf(0);
++      return z < 0 ? null : utf8Decode(u8.subarray(0, z));
++    };
++    const readStrings = (a) => {
++      if (!(a > 0 && a + 8 <= memSize)) return null;
++      const out = [];
++      const adv = new DataView(memory.buffer);
++      for (let at = a; at + 8 <= memSize; at += 8) {
++        const v = adv.getBigUint64(at, true);
++        if (v === 0n) return out;
++        if (v > BigInt(memSize - 1)) return null;
++        const s = readStr(Number(v));
++        if (s === null) return null;
++        out.push(s);
++      }
++      return null;
++    };
++    const filesPtr = num(0), argvPtr = num(8), envPtr = num(16), cwdPtr = num(24);
++    const fdsPtr = num(32), nfds = num(40), textsPtr = num(88);
++    const fileList = readStrings(filesPtr);
++    const argvList = readStrings(argvPtr);
++    const envList = envPtr ? readStrings(envPtr) : null;
++    const cwdStr = cwdPtr ? readStr(cwdPtr) : null;
++    if (fileList === null || argvList === null || (envPtr && envList === null)
++        || (cwdPtr && cwdStr === null)
++        || !Number.isSafeInteger(nfds) || nfds < 0 || nfds > Math.floor(memSize / 8)
++        || (nfds > 0 && (fdsPtr <= 0 || fdsPtr + nfds * 8 > memSize))
++        || !(textsPtr > 0 && textsPtr + 24 <= memSize)) { setErrno(14); return -1; }
++    const textList = [0, 8, 16].map((at) => {
++      const a = Number(dv.getBigUint64(textsPtr + at, true));
++      return a === 0 ? '' : readStr(a);
++    });
++    if (textList.some((s) => s === null)) { setErrno(14); return -1; }
++    const errFd = num(80), closeOthers = !!(num(48) & 1), mask = num(56), group = num(64);
 +    const files = new Map(), flags = new Map();
 +    for (const [fd, obj] of fdTable) {
 +      if (popenFds.has(fd) || (closeOthers && fd > 2 && fd !== errFd)) continue;
@@ -441,7 +639,7 @@ index bf5c89d..7685a4a 100644
 +      if (fdFlags.has(fd)) flags.set(fd, fdFlags.get(fd));
 +    }
 +    let bad = 0;
-+    for (let i = 0, at = num(32); i < num(40); i++, at += 8) {
++    for (let i = 0, at = fdsPtr; i < nfds; i++, at += 8) {
 +      const from = dv.getInt32(at, true), to = dv.getInt32(at + 4, true);
 +      if (!fdTable.has(from)) { bad = 9; continue; }
 +      if (to < 0) files.delete(from); else files.set(to, fdTable.get(from));
@@ -455,14 +653,18 @@ index bf5c89d..7685a4a 100644
 +    child.parent = p;
 +    child.pgid = group < 0 ? (p.pgid || p.pid) : (group || child.pid);
 +    child.cwd = cwd;
++    const spawnEnv = envPtr ? new Map(envList.map((s) => {
++      const i = s.indexOf('=');
++      return i < 0 ? [s, ''] : [s.slice(0, i), s.slice(i + 1)];
++    })) : new Map(env);
 +    child.spawn = {
-+      files: readPtrArray(num(0)), argv: readPtrArray(num(8)), env: readEnv(num(16)),
-+      cwd: num(24) ? readCStr(num(24)) : null, bad, errno: 0, errFd,
-+      texts: [0, 8, 16].map((at) => readCStr(dv.getBigUint64(texts + at, true)))
++      files: fileList, argv: argvList, env: spawnEnv,
++      cwd: cwdStr, bad, errno: 0, errFd,
++      texts: textList
 +    };
 +    child.rt = {
 +      meta, memory: null, exp: null, scratchBase: 0, scratchOff: 0, errnoAddr: 0, lastErrno: 0, ctimePtr: 0,
-+      fdFlags: flags, mmapMaps: new Map(), dirState: new Map(), fdTable: files,
++      fdFlags: flags, mmapMaps: new Map(), dirState: new Map(), dirFree: [], fdTable: files,
 +      popenFds: new Map(), nextPopenFd: 1000,
 +      sigActions: ignored, nodeSigHandlers: new Map(), sigMask: 0n, sigPending: 0n,
 +      sjLive: new Set(), sjLast: 0, atexitFns: [], strerrorCache: new Map(), envPtrs: new Map(),
@@ -500,7 +702,7 @@ index bf5c89d..7685a4a 100644
    // Send a signal to a wasm process from the host (Ctrl-C).  A handler gets a
    // pending bit and runs when its runtime is loaded again; the default
    // disposition terminates the process (the same rules as kill(2) above).
-@@ -2230,7 +2527,8 @@ function create(host, options) {
+@@ -2230,7 +2617,8 @@ function create(host, options) {
        : { handler: 0n, mask: 0n, flags: 0 };
      if (act.handler === 1n) return;
      if (act.handler > 1n) {
@@ -510,7 +712,16 @@ index bf5c89d..7685a4a 100644
          target.pending.interrupted = true;
        target.rt.sigPending |= sigBit(s);
        if (target.status === 'blocked' || target.status === 'ready') target.status = 'ready';
-@@ -2407,6 +2705,7 @@ function create(host, options) {
+@@ -2396,7 +2784,7 @@ function create(host, options) {
+       scratchBase: par.scratchBase, scratchOff: par.scratchOff,
+       errnoAddr: par.errnoAddr, lastErrno: par.lastErrno, ctimePtr: par.ctimePtr,
+       fdFlags: new Map(par.fdFlags), mmapMaps: new Map(par.mmapMaps),
+-      dirState: new Map(par.dirState), fdTable: cfd,
++      dirState: new Map(par.dirState), dirFree: par.dirFree.slice(), fdTable: cfd,
+       popenFds: new Map(par.popenFds), nextPopenFd: par.nextPopenFd,
+       sigActions: new Map(par.sigActions), nodeSigHandlers: new Map(),
+       sigMask: par.sigMask, sigPending: par.sigPending,
+@@ -2407,6 +2795,7 @@ function create(host, options) {
        procBox: made.box, instanceReleased: false
      };
      child.fresh = false;
@@ -518,7 +729,7 @@ index bf5c89d..7685a4a 100644
      child.resuming = true;
      child.pending = { kind: 'fork', role: 'child' };
      child.status = 'ready';
-@@ -2444,14 +2743,30 @@ function create(host, options) {
+@@ -2444,14 +2833,30 @@ function create(host, options) {
        }
      }
      p.fresh = true;
@@ -549,7 +760,7 @@ index bf5c89d..7685a4a 100644
        // deliver signals received while this process was blocked
        if (!p.fresh && sigPending !== 0n) {
          if (meta.copy_stack && exp.__cs_suspend) exp.__cs_suspend.value = 0n;
-@@ -2477,10 +2792,13 @@ function create(host, options) {
+@@ -2477,10 +2882,13 @@ function create(host, options) {
          }
          const entry = meta.entry;
          if (!exp[entry]) throw new Error(`entry ${entry} is not exported`);
@@ -564,7 +775,7 @@ index bf5c89d..7685a4a 100644
        const code = r === undefined ? 0 : Number(BigInt.asIntN(64, BigInt(r))) & 0xff;
        sched.finish(p, code, 0);
      } catch (e) {
-@@ -2490,8 +2808,11 @@ function create(host, options) {
+@@ -2490,8 +2898,11 @@ function create(host, options) {
        if (e instanceof ExitError) sched.finish(p, e.code, 0);
        else if (e instanceof TerminateError) sched.finish(p, 0, e.signal);
        else {
@@ -578,7 +789,7 @@ index bf5c89d..7685a4a 100644
        }
      } finally {
        saveRuntime(p);
-@@ -2507,6 +2828,12 @@ function create(host, options) {
+@@ -2507,6 +2918,12 @@ function create(host, options) {
      // MessageChannel in the host; the core never uses setTimeout).
      yieldToHost: (typeof H.yield === 'function')
        ? () => Promise.resolve(H.yield()) : undefined,
@@ -591,7 +802,7 @@ index bf5c89d..7685a4a 100644
      // Called by the scheduler only when every process is blocked.  In real
      // time (the default) it waits for the nearest timer through the host's
      // sleep (setTimeout in node, so other events, Ctrl-C and promises run);
-@@ -2554,6 +2881,7 @@ function create(host, options) {
+@@ -2554,6 +2971,7 @@ function create(host, options) {
        });
      },
      closeAllFds: (p) => {

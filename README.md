@@ -181,7 +181,7 @@ clang. Синус и прочая математика взяты из musl, а 
 | `src/memfs.js` | файловая система в памяти: inode, жёсткие и символьные ссылки, `/dev/null`, `/dev/zero`, `/dev/tty` |
 | `src/vwpk.js` | читает пакет `.vwpk` из `vos-packages`: это zip |
 | `src/wasmmat.js`, `src/wasmmat-wasm.js` | два преобразователя ELF в wasm: на JS и запуск того, что в `bin/wasmmat.wasm` |
-| `core/` | ядро из tinycc с правкой `programs/wasmcore.patch` (коммит 95c9b21 ветки `wasm-merge`, в tinycc его пока нет); два файла обёрнуты в функцию |
+| `core/` | ядро из tinycc с правкой `programs/wasmcore.patch` (ядро SubQ 68b4cf7 с нашими trap, spawn и chdir, в tinycc его пока нет); два файла обёрнуты в функцию |
 | `bin/` | `busybox.wasm` и список команд, `tcc.wasm`, заголовки и библиотека C для него, `wasmmat.wasm` |
 | `programs/` | правки, настройка и порт BusyBox; `wasmmat`; сборка `tcc`; правки tinycc, которых ещё нет в его ветке |
 | `programs/python/` | CPython: настройка, правка, заголовки и порт; `clang/` связывает код clang с ядром, `ffi/` нужна модулю `ctypes`, `lib/` модули для машины без сети |
