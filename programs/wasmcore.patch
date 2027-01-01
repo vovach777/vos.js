@@ -2,7 +2,7 @@ The core at commit 95c9b21 of the branch wasm-merge, which is not in vovach777/t
 program made by tcc, the scheduler's pauses, POSIX record locks in fcntl, output that waits for the
 terminal, at most 150 MB of memory kept for the next fork.
 diff --git a/tools/wasmcore.js b/tools/wasmcore.js
-index bf5c89d2..1848accc 100644
+index bf5c89d..f740d34 100644
 --- a/tools/wasmcore.js
 +++ b/tools/wasmcore.js
 @@ -582,6 +582,86 @@ function create(host, options) {
@@ -180,7 +180,7 @@ index bf5c89d2..1848accc 100644
 +          else if (whence === 2) {
 +            const st = statOfFd(f);
 +            base = st ? BigInt(Math.trunc(Number(st.size || 0))) : 0n;
-+          }
+           }
 +          let start = base + rawStart;
 +          let end;
 +          if (rawLen === 0n) end = null;
@@ -217,7 +217,7 @@ index bf5c89d2..1848accc 100644
 +              setErrno(11);                           // EAGAIN
 +              return -1;
 +            }
-           }
++          }
 +          replaceLockRange(key, proc.pid, ltype, start, end);
            return 0;
          }
@@ -377,7 +377,7 @@ index bf5c89d2..1848accc 100644
      child.resuming = true;
      child.pending = { kind: 'fork', role: 'child' };
      child.status = 'ready';
-@@ -2444,6 +2658,7 @@ function create(host, options) {
+@@ -2444,9 +2658,24 @@ function create(host, options) {
        }
      }
      p.fresh = true;
@@ -385,7 +385,24 @@ index bf5c89d2..1848accc 100644
      p.resuming = false;
      p.status = 'ready';
    }
-@@ -2477,10 +2692,13 @@ function create(host, options) {
++  // A trap of wasm is the fault of one program, like a fault of the processor:
++  // the signal that a parent sees in waitpid.  0: not a trap, an error of the
++  // host.  Engines word the same trap differently: V8, JavaScriptCore, SpiderMonkey.
++  // The frames are gone by now, so a handler of the program is not called.
++  function trapSignal(e) {
++    const m = String(e && e.message);
++    if (e instanceof WebAssembly.RuntimeError) {
++      if (/unreachable/i.test(m)) return 4;                                     // SIGILL
++      if (/divi[ds]|remainder|integer overflow|unrepresentable|trunc|conversion to integer/i.test(m)) return 8;   // SIGFPE
++      return 11;                                                                // SIGSEGV: memory, call_indirect
++    }
++    // the stack of the engine is over
++    return /call stack|too much recursion/i.test(m) ? 11 : 0;
++  }
+   function runProcess(p) {
+     currentProc = p;
+     loadRuntime(p);
+@@ -2477,10 +2706,13 @@ function create(host, options) {
          }
          const entry = meta.entry;
          if (!exp[entry]) throw new Error(`entry ${entry} is not exported`);
@@ -400,7 +417,21 @@ index bf5c89d2..1848accc 100644
        const code = r === undefined ? 0 : Number(BigInt.asIntN(64, BigInt(r))) & 0xff;
        sched.finish(p, code, 0);
      } catch (e) {
-@@ -2507,6 +2725,12 @@ function create(host, options) {
+@@ -2490,8 +2722,11 @@ function create(host, options) {
+       if (e instanceof ExitError) sched.finish(p, e.code, 0);
+       else if (e instanceof TerminateError) sched.finish(p, 0, e.signal);
+       else {
+-        writeStderr(String(e && e.stack || e) + '\n');
+-        sched.finish(p, 1, 0);
++        // the shell says "Segmentation fault", as for any signal; the stack of
++        // the engine is shown when it is an error of the host, or nobody waits
++        const sig = trapSignal(e);
++        if (!sig || p === sched.root) writeStderr(String(e && e.stack || e) + '\n');
++        sched.finish(p, sig ? 0 : 1, sig);
+       }
+     } finally {
+       saveRuntime(p);
+@@ -2507,6 +2742,12 @@ function create(host, options) {
      // MessageChannel in the host; the core never uses setTimeout).
      yieldToHost: (typeof H.yield === 'function')
        ? () => Promise.resolve(H.yield()) : undefined,
@@ -413,7 +444,7 @@ index bf5c89d2..1848accc 100644
      // Called by the scheduler only when every process is blocked.  In real
      // time (the default) it waits for the nearest timer through the host's
      // sleep (setTimeout in node, so other events, Ctrl-C and promises run);
-@@ -2554,6 +2778,7 @@ function create(host, options) {
+@@ -2554,6 +2795,7 @@ function create(host, options) {
        });
      },
      closeAllFds: (p) => {
@@ -422,7 +453,7 @@ index bf5c89d2..1848accc 100644
          if (p.pending.cancel) { try { p.pending.cancel(); } catch (e) {} }
          p.pending = null;
 diff --git a/tools/wasmproc.js b/tools/wasmproc.js
-index d1360b53..27a7fc91 100644
+index d1360b5..27a7fc9 100644
 --- a/tools/wasmproc.js
 +++ b/tools/wasmproc.js
 @@ -96,6 +96,8 @@ class Scheduler {
@@ -490,7 +521,7 @@ index d1360b53..27a7fc91 100644
          await this.host.yieldToHost();
          sliceStart = hostNow();
 diff --git a/tools/wasmterm.js b/tools/wasmterm.js
-index 4fdfa7f3..19c50e3f 100644
+index 4fdfa7f..19c50e3 100644
 --- a/tools/wasmterm.js
 +++ b/tools/wasmterm.js
 @@ -94,7 +94,9 @@ class Terminal {

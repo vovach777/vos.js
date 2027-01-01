@@ -2662,6 +2662,20 @@ function create(host, options) {
     p.resuming = false;
     p.status = 'ready';
   }
+  // A trap of wasm is the fault of one program, like a fault of the processor:
+  // the signal that a parent sees in waitpid.  0: not a trap, an error of the
+  // host.  Engines word the same trap differently: V8, JavaScriptCore, SpiderMonkey.
+  // The frames are gone by now, so a handler of the program is not called.
+  function trapSignal(e) {
+    const m = String(e && e.message);
+    if (e instanceof WebAssembly.RuntimeError) {
+      if (/unreachable/i.test(m)) return 4;                                     // SIGILL
+      if (/divi[ds]|remainder|integer overflow|unrepresentable|trunc|conversion to integer/i.test(m)) return 8;   // SIGFPE
+      return 11;                                                                // SIGSEGV: memory, call_indirect
+    }
+    // the stack of the engine is over
+    return /call stack|too much recursion/i.test(m) ? 11 : 0;
+  }
   function runProcess(p) {
     currentProc = p;
     loadRuntime(p);
@@ -2708,8 +2722,11 @@ function create(host, options) {
       if (e instanceof ExitError) sched.finish(p, e.code, 0);
       else if (e instanceof TerminateError) sched.finish(p, 0, e.signal);
       else {
-        writeStderr(String(e && e.stack || e) + '\n');
-        sched.finish(p, 1, 0);
+        // the shell says "Segmentation fault", as for any signal; the stack of
+        // the engine is shown when it is an error of the host, or nobody waits
+        const sig = trapSignal(e);
+        if (!sig || p === sched.root) writeStderr(String(e && e.stack || e) + '\n');
+        sched.finish(p, sig ? 0 : 1, sig);
       }
     } finally {
       saveRuntime(p);

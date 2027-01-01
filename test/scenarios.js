@@ -221,6 +221,17 @@
       t.note('^C to prompt ' + (Date.now() - t0) + ' ms');
       same(await run(t, 'echo $?'), '130');
     }],
+    ['tcc: a fault kills one program, by a signal', async (t) => {
+      // the parent sees the signal, as from a processor: 8 SIGFPE, 11 SIGSEGV; the others go on
+      await type(t, 'flt.c', ['#include <stdio.h>', '#include <unistd.h>', '#include <sys/wait.h>', 'volatile int zero;',
+        'int deep(int n) { volatile char b[64]; b[0] = n; return deep(n + 1) + b[0]; }', 'int main(void) {', '  int i, st;',
+        '  for (i = 0; i < 5; i++) {', '    if (fork() == 0) {', '      if (i == 0) return 1 / zero;', '      if (i == 1) return 1 % zero;',
+        '      if (i == 2) return *(volatile int *)0xf0000000UL;',
+        '      if (i == 3) return deep(0);', '      return 5;', '    }',
+        '    wait(&st);', '    if (WIFSIGNALED(st)) printf("[sig %d]", WTERMSIG(st)); else printf("[exit %d]", WEXITSTATUS(st));', '    fflush(stdout);', '  }',
+        '  return 1 / zero;', '}']);
+      same(await run(t, 'tcc flt.c -o flt && ./flt; echo " $?"', 60000), '[sig 8][sig 8][sig 11][sig 11][exit 5]Floating point exception\n 136');
+    }],
     ['tcc: undefined behaviour that is refused before the run', async (t) => {
       await type(t, 'sj.c', ['#include <setjmp.h>', 'jmp_buf b;', 'int main(void) { int x = setjmp(b); return x; }']);
       const s = await run(t, 'tcc sj.c -o sj && ./sj; echo $?', 60000);
