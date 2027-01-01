@@ -3,7 +3,7 @@ program made by tcc, the scheduler's pauses, POSIX record locks in fcntl, output
 terminal, at most 150 MB of memory kept for the next fork.  On top of it ours: a trap of wasm is a
 signal; fork and exec in one call, without a copy of the memory (spawnProcess).
 diff --git a/tools/wasmcore.js b/tools/wasmcore.js
-index bf5c89d..0f5269a 100644
+index bf5c89d..7685a4a 100644
 --- a/tools/wasmcore.js
 +++ b/tools/wasmcore.js
 @@ -369,6 +369,13 @@ function create(host, options) {
@@ -145,6 +145,15 @@ index bf5c89d..0f5269a 100644
            return BigInt(len);
          }
          const r = jsWrite(f, b, 0, len);
+@@ -1146,7 +1239,7 @@ function create(host, options) {
+           const rp = resolvePath(readCStr(p));
+           const st = hcall(currentProc, 'stat', rp);
+           if (!isDir(st)) { setErrno(20); return -1; }
+-          cwd = rp;
++          cwd = proc.cwd = rp;   // exec looks a relative name up in proc.cwd
+           return 0;
+         } catch (e) { if (e === HOST_SUSPEND) throw e; return setErrno(e); }
+       };
 @@ -1225,7 +1318,10 @@ function create(host, options) {
          const obj = fdTable.get(o);
          if (!obj) { setErrno(9); return -1; }

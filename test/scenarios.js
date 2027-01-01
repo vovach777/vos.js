@@ -237,6 +237,11 @@
         '  return 1 / zero;', '}']);
       same(await run(t, 'tcc flt.c -o flt && ./flt; echo " $?"', 60000), '[sig 8][sig 8][sig 11][sig 11][exit 5]Floating point exception\n 136');
     }],
+    ['sh: a relative name after cd in a subshell', async (t) => {
+      // exec without a fork after chdir: the name is looked up in the new folder
+      await run(t, "mkdir -p cdd; printf '#!/bin/sh\\necho found\\n' > cdd/p; chmod 755 cdd/p");
+      same(await run(t, '(cd cdd; ./p)'), 'found');
+    }],
     ['tcc: undefined behaviour that is refused before the run', async (t) => {
       await type(t, 'sj.c', ['#include <setjmp.h>', 'jmp_buf b;', 'int main(void) { int x = setjmp(b); return x; }']);
       const s = await run(t, 'tcc sj.c -o sj && ./sj; echo $?', 60000);

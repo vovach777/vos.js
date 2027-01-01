@@ -1239,7 +1239,7 @@ function create(host, options) {
           const rp = resolvePath(readCStr(p));
           const st = hcall(currentProc, 'stat', rp);
           if (!isDir(st)) { setErrno(20); return -1; }
-          cwd = rp;
+          cwd = proc.cwd = rp;   // exec looks a relative name up in proc.cwd
           return 0;
         } catch (e) { if (e === HOST_SUSPEND) throw e; return setErrno(e); }
       };
