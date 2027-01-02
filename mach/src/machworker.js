@@ -224,6 +224,31 @@ function mergeSnapshots(base, ours, theirs) {
   return { merged: merged, conflicts: conflicts.sort(), copies: copies, fromTheirs: fromTheirs };
 }
 
+function diffSnapshotPaths(a, b) {
+  const out = new Set();
+  for (const [p, e] of a) if (!b.has(p) || !entEqual(e, b.get(p))) out.add(p);
+  for (const p of b.keys()) if (!a.has(p)) out.add(p);
+  return out;
+}
+
+function rollbackMergeSnapshot(pre, merged, touched) {
+  if (!touched || !touched.size) return;
+  const cur = fileSnapshot();
+  const target = cloneSnapshot(cur);
+  let any = false;
+  for (const p of touched) {
+    // If a fresh edit happened on top of the merge, keep the fresh edit.
+    if (!entEqual(cur.get(p), merged.get(p))) continue;
+    const old = pre.get(p);
+    if (old) {
+      if (!entEqual(cur.get(p), old)) { target.set(p, cloneEntry(old)); any = true; }
+    } else if (target.has(p)) {
+      target.delete(p); any = true;
+    }
+  }
+  if (any) applySnapshot(cur, target);
+}
+
 function applySnapshot(ours, target) {
   const f = session.fs, VF = globalThis.VosFS;
   const prevQuiet = f._quietRevision;
@@ -398,6 +423,30 @@ function conflictNames(mr) {
   return out;
 }
 
+// Упаковать сессию и вернуть снимок и ревизию ровно того состояния,
+// которое попало в bytes.  Если состояние не менялось во время session.save(),
+// это снимок до save и его ревизия.  Если состояние менялось на каждой попытке,
+// последние bytes восстанавливаются из tar (снимок точный), а ревизия берётся
+// до последней упаковки: она не новее bytes, поэтому следующая запись не
+// пропустится.
+async function packageSessionExact() {
+  let bytes = null, rev = null, snap = null;
+  for (let i = 0; i < 5; i++) {
+    const a = stateRevisionNow();
+    const s = fileSnapshot();
+    bytes = await session.save();
+    const b = stateRevisionNow();
+    if (a === b) { rev = b; snap = s; break; }
+    if (i === 4) {
+      const a2 = stateRevisionNow();
+      bytes = await session.save();
+      rev = a2;
+      snap = snapshotFromTar(bytes, templateSnap);
+    }
+  }
+  return { bytes: bytes, rev: rev, snap: snap };
+}
+
 async function saveStoreSession(includeData, force) {
   const revNow = stateRevisionNow();
   if (!force && revNow !== null && revNow === lastSavedRevision) {
@@ -409,10 +458,6 @@ async function saveStoreSession(includeData, force) {
       return { saved: false, unchanged: true, merged: false };
     }
   }
-  // От какого своего состояния считаем каждую попытку слияния.  После
-  // ECONFLICT неудачное вливание откатывается: иначе имя.conflict из первой
-  // попытки попадёт в «свои» файлы и повторится как имя.conflict-2.
-  const oursOrig = fileSnapshot();
   for (let attempt = 0; attempt < 32; attempt++) {
     const rec = await store.getRecord(storeName);
     const theirs = rec ? snapshotFromTar(rec.data, templateSnap)
@@ -420,33 +465,27 @@ async function saveStoreSession(includeData, force) {
     const ours = fileSnapshot();
     const base = storeBaseSnap || cloneSnapshot(theirs);
     const mr = mergeSnapshots(base, ours, theirs);
-    const changed = applySnapshot(ours, mr.merged);
-    let bytes, revision;
-    for (let i = 0; i < 5; i++) {
-      const a = stateRevisionNow();
-      bytes = await session.save();
-      const b = stateRevisionNow();
-      if (a === b) { revision = b; break; }
-      if (i === 4) { bytes = await session.save(); revision = stateRevisionNow(); }
-    }
+    const touched = diffSnapshotPaths(ours, mr.merged);
+    applySnapshot(ours, mr.merged);
+    const packed = await packageSessionExact();
     try {
-      const out = await store.putRecord(storeName, bytes, rec ? rec.rev : null, {});
+      const out = await store.putRecord(storeName, packed.bytes, rec ? rec.rev : null, {});
       storeRecordRev = out.rev;
-      storeBaseSnap = fileSnapshot();
-      lastSavedRevision = stateRevisionNow();
+      storeBaseSnap = cloneSnapshot(packed.snap);
+      lastSavedRevision = packed.rev;
       lastSavedData = null;
       const mergedNow = mr.fromTheirs || pendingMerged;
       pendingMerged = false;
       return {
-        saved: true, unchanged: false, data: bytes, merged: mergedNow,
+        saved: true, unchanged: false, data: packed.bytes, merged: mergedNow,
         conflicts: mr.conflicts, conflictCopies: mr.copies,
         conflictFiles: conflictNames(mr)
       };
     } catch (e) {
-      // Любая неудача записи откатывает влитое слияние к своему состоянию до
-      // попытки: иначе чужой вариант останется в своих файлах при прежнем
-      // общем предке, и следующее сохранение примет его за нашу правку.
-      applySnapshot(fileSnapshot(), oursOrig);
+      // Откатываем только то, что внесло слияние: свежие правки, сделанные пока
+      // шли session.save()/putRecord(), должны остаться.  Это и при ECONFLICT,
+      // и при ошибке записи (квота и т.п.).
+      rollbackMergeSnapshot(ours, mr.merged, touched);
       if (e && e.code === 'ECONFLICT' && attempt < 31) continue;
       throw e;
     }
@@ -1056,10 +1095,10 @@ self.onmessage = async (e) => {
       } else if (rev !== null && rev === lastSavedRevision && lastSavedData) {
         r = { data: lastSavedData, unchanged: true };
       } else {
-        const data = await session.save();
-        lastSavedRevision = stateRevisionNow();
-        lastSavedData = data;
-        r = { data: data, unchanged: false };
+        const packed = await packageSessionExact();
+        lastSavedRevision = packed.rev;
+        lastSavedData = packed.bytes;
+        r = { data: packed.bytes, unchanged: false };
       }
       attachPendingConflicts(r);
     }
@@ -1079,18 +1118,22 @@ self.onmessage = async (e) => {
       if (bytes.length) {
         await session.load(bytes);
         lastSavedData = store ? null : bytes;
-        lastSavedRevision = stateRevisionNow();
         if (store) {
-          storeBaseSnap = fileSnapshot();
           try {
-            await store.save(storeName, session, { force: true });
-            storeBaseSnap = fileSnapshot();
-            lastSavedRevision = stateRevisionNow();
+            // Пакет и его снимок/ревизия — ровно записанные bytes; ожидание
+            // IndexedDB не смешивает в общий предок чужие свежие записи.
+            const packed = await packageSessionExact();
+            const rec = await store.getRecord(storeName);
+            const out = await store.putRecord(storeName, packed.bytes, rec ? rec.rev : null, { force: true });
+            storeRecordRev = out.rev;
+            storeBaseSnap = cloneSnapshot(packed.snap);
+            lastSavedRevision = packed.rev;
             r = { loaded: true };
           } catch (e) {
             r = Object.assign({ loaded: true }, storeErrorResult(e));
           }
         } else {
+          lastSavedRevision = stateRevisionNow();
           r = { loaded: true };
         }
       }
